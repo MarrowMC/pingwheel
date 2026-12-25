@@ -15,8 +15,8 @@ pub const VANILLA_LINE_HEIGHT: f32 = 9.0f32
 /// Off-screen cull margin for `PingLocationRenderer` in logical GUI pixels.
 priv const DRAW_CULL_MARGIN: f32 = 256.0f32
 
-/// `sqrt(2) * 2.5` = half-diagonal of upstream's `5x5` square rotated by 45 degrees.
-priv const DIAMOND_HALF_DIAG: f32 = 3.5355339f32
+/// 45 degrees in radians (`PI / 4`) for the default rotated `5x5` diamond icon.
+priv const QUARTER_PI: f32 = 0.7853981633974483f32
 
 /// Precomputed safe-zone geometry for `DirectionIndicatorRenderer`.
 @derive(Copy, Eq)
@@ -84,40 +84,14 @@ priv fn solid_style(rgba: u32) -> marrow.SurfaceStyle {
     }
 }
 
-/// Draws the default 45-degree diamond ping icon centered at `(cx, cy)` with `scale`.
-///
-/// Note (`GAP-PW-03`): emits non-overlapping horizontal `Ui.surface` strips approximating
-/// upstream's `rotateZ(PI/4)` `5x5` fill (uniform alpha when translucent). Replace with a
-/// single rotated `5x5` fill once `Ui.push_pose` / `Ui.pop_pose` lands in Marrow core.
+/// Draws upstream's default `5x5` square rotated 45 degrees (`PI / 4`) via `Ui.push_pose`.
 priv fn draw_default_diamond(cx: f32, cy: f32, scale: f32, rgba: u32) needs { marrow.Ui } {
-    if (rgba & 0xFFu32) == 0u32 {
+    if (rgba & 0xFFu32) == 0u32 || !(scale > 0.0f32) {
         return
     }
-    let r: f32 = DIAMOND_HALF_DIAG * scale
-    if !(r > 0.25f32) {
-        return
-    }
-    let slices_f: f32 = std.f32.floor(r * 4.0f32 + 0.5f32)
-    let slices: i32 = if slices_f < 5.0f32 {
-        5i32
-    } else if slices_f > 19.0f32 {
-        19i32
-    } else {
-        let s: i32 = slices_f.to_i32()
-        if (s % 2i32) == 0i32 { s + 1i32 } else { s }
-    }
-    let total_h: f32 = r * 2.0f32
-    let sh: f32 = total_h / slices.to_f32()
-    let st: marrow.SurfaceStyle = solid_style(rgba)
-    let i: i32 = 0i32
-    while i < slices {
-        let y0: f32 = cy - r + i.to_f32() * sh
-        let ym: f32 = y0 + sh * 0.5f32
-        let half_w: f32 = r - std.f32.abs(ym - cy)
-        if half_w > 0.05f32 {
-            marrow.Ui.surface(marrow.rect(cx - half_w, y0, half_w * 2.0f32, sh), st)
-        }
-        i += 1i32
+    if marrow.Ui.push_pose(cx, cy, scale, scale, QUARTER_PI) {
+        marrow.Ui.surface(marrow.rect(-2.5f32, -2.5f32, 5.0f32, 5.0f32), solid_style(rgba))
+        marrow.Ui.pop_pose()
     }
 }
 
@@ -129,7 +103,6 @@ priv fn draw_centered_sprite(
     cy: f32,
     size: f32,
     tint_rgba: u32,
-    transform: u8,
 ) needs { marrow.Ui } {
     if !(size > 0.0f32) || (tint_rgba & 0xFFu32) == 0u32 {
         return
@@ -137,7 +110,7 @@ priv fn draw_centered_sprite(
     let half: f32 = size * 0.5f32
     let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, src_w, src_h)
     let dst: marrow.Rect = marrow.rect(cx - half, cy - half, size, size)
-    let _ok: bool = marrow.Ui.sprite_ex(sprite_key, src, dst, tint_rgba, transform)
+    let _ok: bool = marrow.Ui.sprite(sprite_key, src, dst, tint_rgba)
 }
 
 priv fn draw_ping_icon(
@@ -150,12 +123,12 @@ priv fn draw_ping_icon(
     opacity: f32,
 ) needs { marrow.Ui } {
     let color: u32 = apply_opacity_rgba(base_rgba, opacity)
-    if (color & 0xFFu32) == 0u32 {
+    if (color & 0xFFu32) == 0u32 || !(scale > 0.0f32) {
         return
     }
     if ping.item_icon_key != 0u64 && cli.cfg.item_icon_visible {
-        // Note (`GAP-PW-07`): `Ui.item` in `MHP1` currently clamps `>= 18x18` to `16x16`
-        // and does not yet apply `opacity < 1.0`, `NO_DECORATIONS`, or `NO_POP`.
+        // Upstream passes only the ping's alpha to item icons (preserving natural item RGB).
+        let item_tint: u32 = apply_opacity_rgba(COLOR_WHITE_RGBA, opacity)
         let sz: f32 = 16.0f32 * scale
         let half: f32 = sz * 0.5f32
         let iv: marrow.ItemView = marrow.ItemView {
@@ -170,7 +143,10 @@ priv fn draw_ping_icon(
             key: ping.item_icon_key
             count_i64: 0i64
         }
-        marrow.Ui.item("pingwheel.ping.item", iv, marrow.rect(cx - half, cy - half, sz, sz))
+        let flags: u8 = marrow.UI_ITEM_FLAG_EXACT_SIZE
+            | marrow.UI_ITEM_FLAG_NO_DECORATIONS
+            | marrow.UI_ITEM_FLAG_NO_POP
+        marrow.Ui.item_ex("pingwheel.ping.item", iv, marrow.rect(cx - half, cy - half, sz, sz), item_tint, flags)
         return
     }
     if cli.has_custom_ping_tex {
@@ -182,17 +158,14 @@ priv fn draw_ping_icon(
             cy,
             12.0f32 * scale,
             color,
-            marrow.SPRITE_ROT_0,
         )
         return
     }
     draw_default_diamond(cx, cy, scale, color)
 }
 
-/// Draws a scaled translucent label matching upstream `DrawContext.renderLabel`.
-///
-/// Note (`GAP-PW-02`): `show_head` reserves space for and draws the 8x8 player skin face + hat
-/// once `Ui.player_head` lands in Marrow core. Currently omitted (no fake placeholder box).
+/// Draws a scaled translucent label with an optional 8x8 player skin head (face + hat layer),
+/// matching upstream `DrawContext.renderLabel` and `DrawContext.renderPlayerHead`.
 priv fn draw_label(
     id: str,
     text: str,
@@ -200,6 +173,7 @@ priv fn draw_label(
     cy: f32,
     scale: f32,
     y_offset: f32,
+    head_uuid: Option<Uuid>,
     text_rgba: u32,
     opacity: f32,
     rich: bool,
@@ -207,8 +181,12 @@ priv fn draw_label(
     if text.is_empty() || !(scale > 0.0f32) {
         return
     }
+    let has_head: bool = match head_uuid {
+        .Some(u) => !u.is_nil(),
+        .None => false,
+    }
     let flags: u8 = if rich { marrow.GLYPH_FLAG_RICH } else { 0u8 }
-    let extra_w: f32 = 0.0f32
+    let extra_w: f32 = if has_head { 10.0f32 } else { 0.0f32 }
     let measured: f32 = marrow.Ui.measure_text(text, 0u8, 1.0f32, flags)
     let text_w: f32 = measured + extra_w
     let text_h: f32 = VANILLA_LINE_HEIGHT
@@ -235,6 +213,18 @@ priv fn draw_label(
         fg_rgba,
         flags | marrow.GLYPH_FLAG_NO_NODE,
     )
+    if head_uuid is .Some(u) {
+        if !u.is_nil() {
+            let head_r: marrow.Rect = marrow.rect(
+                cx + (ox - 0.5f32) * scale,
+                cy + (oy - 0.5f32) * scale,
+                8.0f32 * scale,
+                8.0f32 * scale,
+            )
+            let head_tint: u32 = apply_opacity_rgba(COLOR_WHITE_RGBA, opacity)
+            let _ok: bool = marrow.Ui.player_head(u.hi, u.lo, head_r, head_tint, marrow.PLAYER_HEAD_FLAG_HAT)
+        }
+    }
 }
 
 priv fn draw_direction_indicator(
@@ -259,15 +249,17 @@ priv fn draw_direction_indicator(
     let icon_y: f32 = edge.y - sa * 12.0f32 * ping_scale
     draw_ping_icon(cli, ping, icon_x, icon_y, ping_scale, ping_color, opacity)
 
-    // Upstream: rotateZ(angle); scale(pingSize * 0.25); translate(-5, 0); renderTexture(arrow, 10).
-    // Note (`GAP-PW-03`): uses nearest 90-degree quarter-turn until arbitrary-angle 2D rotation lands.
+    // Upstream: translate(edge); rotateZ(angle); scale(pingSize * 0.25); translate(-5, 0); renderTexture(arrow, 10).
     let arrow_scale: f32 = ping_size * 0.25f32
-    let arrow_size: f32 = 10.0f32 * arrow_scale
-    let arrow_x: f32 = edge.x - ca * 5.0f32 * arrow_scale
-    let arrow_y: f32 = edge.y - sa * 5.0f32 * arrow_scale
     let arrow_color: u32 = apply_opacity_rgba(ping_color, opacity)
-    let rot: u8 = nearest_quarter_turn(angle)
-    draw_centered_sprite(tex_arrow_hash(), TEX_ARROW_PX, TEX_ARROW_PX, arrow_x, arrow_y, arrow_size, arrow_color, rot)
+    if arrow_scale > 0.0f32 && (arrow_color & 0xFFu32) != 0u32 {
+        if marrow.Ui.push_pose(edge.x, edge.y, arrow_scale, arrow_scale, angle) {
+            let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, TEX_ARROW_PX, TEX_ARROW_PX)
+            let dst: marrow.Rect = marrow.rect(-10.0f32, -5.0f32, 10.0f32, 10.0f32)
+            let _ok: bool = marrow.Ui.sprite(tex_arrow_hash(), src, dst, arrow_color)
+            marrow.Ui.pop_pose()
+        }
+    }
 }
 
 priv fn draw_ping_location(
@@ -288,13 +280,18 @@ priv fn draw_ping_location(
     let dist_color: u32 = resolve_label_rgba(cli.cfg.team_color_mode, ping.team_rgba)
     let ping_color: u32 = resolve_ping_rgba(cli.cfg.team_color_mode, ping.team_rgba)
 
+    let compact_head: Option<Uuid> = if cli.cfg.player_info_mode == PlayerInfoMode.Compact && ping.has_author_info {
+        .Some(ping.author_id)
+    } else {
+        .None
+    }
     let dist_num: str = format_distance_1dp(ping.distance)
     let dist_text: str = fmt_1(cli.unit_meters_tmpl, dist_num)
-    draw_label("pingwheel.ping.dist", dist_text, sp.x, sp.y, scale, -1.5f32, dist_color, opacity, false)
+    draw_label("pingwheel.ping.dist", dist_text, sp.x, sp.y, scale, -1.5f32, compact_head, dist_color, opacity, false)
 
     if cli.target_uid != 0u64 && ping.uid == cli.target_uid {
         let icon_h: u64 = if ping.is_permanent(cli.cfg) { tex_cross_hash() } else { tex_lock_hash() }
-        draw_centered_sprite(icon_h, TEX_ICON_PX, TEX_ICON_PX, sp.x, sp.y, 12.0f32 * scale, ping_color, marrow.SPRITE_ROT_0)
+        draw_centered_sprite(icon_h, TEX_ICON_PX, TEX_ICON_PX, sp.x, sp.y, 12.0f32 * scale, ping_color)
     } else {
         draw_ping_icon(cli, ping, sp.x, sp.y, scale, ping_color, opacity)
     }
@@ -306,9 +303,9 @@ priv fn draw_ping_location(
         let label_text: str = if use_team {
             ping.author_name.clone()
         } else {
-            strip_section_signs(ping.author_name)
+            strip_formatting_codes(ping.author_name)
         }
-        draw_label("pingwheel.ping.author", label_text, sp.x, sp.y, scale, 1.75f32, COLOR_WHITE_RGBA, opacity, use_team)
+        draw_label("pingwheel.ping.author", label_text, sp.x, sp.y, scale, 1.75f32, .Some(ping.author_id), COLOR_WHITE_RGBA, opacity, use_team)
     }
 }
 

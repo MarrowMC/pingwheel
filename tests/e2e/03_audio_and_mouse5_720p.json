@@ -1,8 +1,8 @@
 {
   "version": 1,
   "id": "03_audio_and_mouse5_720p",
-  "title": "Ping Wheel - Silent WAV Audio Proof (ping + lock) & Mouse 5 Keybind",
-  "description": "Binds key.pingwheel.ping_location to key.mouse.5, triggers a block ping and lock via GLFW mouse button 4 (SDL3 Mouse 5), captures subtitles, and records ONLY pingwheel:ping and pingwheel:lock into WAV via ALSOFT_DRIVERS=wave.",
+  "title": "Ping Wheel - Fresh Default Mouse 5 & Silent WAV Audio Proof",
+  "description": "Uses NO keybind override in options.txt, proving TBL_KEYBIND KEYTYPE_MOUSE defaults key.pingwheel.ping_location to Mouse 5 (SDL3 button 5 / GLFW button 4). Triggers ping and lock and captures ONLY pingwheel:ping and pingwheel:lock into WAV via ALSOFT_DRIVERS=wave.",
   "mods": [
     "pingwheel"
   ],
@@ -22,6 +22,9 @@
     "Command failed (result=0): /difficulty ",
     "Command failed (result=0): /clear @p",
     "Command failed (result=0): /kill @e",
+    "Command failed (result=0): /effect ",
+    "Command failed (result=0): /team ",
+    "Command failed (result=0): /damage ",
     "Command failed (result=0): fill ",
     "Command failed (result=0): /setblock ",
     "Command failed (result=0): /tp ",
@@ -48,7 +51,7 @@
     "overrideHeight": 720,
     "renderClouds": "false",
     "graphicsMode": 1,
-    "bobView": false,
+    "bobView": true,
     "fov": 70,
     "gamma": 0.7,
     "pauseOnLostFocus": false,
@@ -62,8 +65,7 @@
     "soundCategory_voice": 0,
     "soundCategory_player": 0,
     "soundCategory_ui": 1,
-    "showSubtitles": true,
-    "key_key.pingwheel.ping_location": "key.mouse.5"
+    "showSubtitles": true
   },
   "world": {
     "name": "pw_audio_720p",
@@ -243,22 +245,6 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/setblock 0 64 6 minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 0 65 6 minecraft:diamond_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
         "type": "fill_blocks",
         "min": [
           -6,
@@ -271,46 +257,6 @@
           24
         ],
         "id": "minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock -6 67 24 minecraft:gold_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 5 64 9 minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 5 65 9 minecraft:emerald_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 2 64 6 minecraft:oak_planks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock -2 64 6 minecraft:oak_planks"
       }
     },
     {
@@ -393,7 +339,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 8
+        "frames": 6
       }
     }
   ],
@@ -411,6 +357,76 @@
       "value": null,
       "timeout_ms": 10000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 6 minecraft:deepslate_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 65 6 minecraft:diamond_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -6 67 24 minecraft:gold_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 5 64 9 minecraft:deepslate_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 5 65 9 minecraft:emerald_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 64 6 minecraft:oak_planks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -2 64 6 minecraft:oak_planks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
     },
     {
       "method": "POST",

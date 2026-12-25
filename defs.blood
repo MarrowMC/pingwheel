@@ -81,6 +81,9 @@ pub const KEYBIND_PING_ID: str = "pingwheel:ping_location"
 /// Vanilla `KeyMapping.getName()` for the ping location keybind.
 pub const KEYBIND_PING_NAME: str = "key.pingwheel.ping_location"
 
+/// Default 1-based SDL3 mouse button for `key.pingwheel.ping_location` (`InputConstants.MOUSE_BUTTON_5`).
+pub const DEFAULT_PING_MOUSE_BUTTON: u16 = 5u16
+
 /// Full namespaced identifier for the open settings keybind (`key.pingwheel.open_settings`).
 pub const KEYBIND_SETTINGS_ID: str = "pingwheel:open_settings"
 
@@ -221,10 +224,8 @@ pub fn chan_ping_s2c() -> u64 {
 
 /// Registers declarative `MCNT` sound events and keybinds harvested by `marrow fuse --compile`.
 ///
-/// Note on `GAP-PW-04`: `content.KeybindDef` only encodes keyboard GLFW defaults on this SDK
-/// snapshot, so `pingwheel:ping_location` registers with `default_key: 0` (unbound) until
-/// `TBL_KEYBIND` supports `KEY_TYPE_MOUSE` (`MOUSE_BUTTON_5 = 5`). Players can still bind
-/// `key.mouse.5` (or any key/button) in Controls or `options.txt`.
+/// `pingwheel:ping_location` defaults to `Mouse 5` (SDL3 button `5`, `KEYTYPE_MOUSE`) and
+/// `pingwheel:open_settings` defaults to unbound, matching upstream `InputUtils`.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
     pack.add_sound(
         MOD_ID,
@@ -258,20 +259,13 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
             flags: 0u32
         },
     )
-    pack.add_keybind(
+    pack.add_mouse_keybind(
         MOD_ID,
         "ping_location",
         KEYBIND_CATEGORY_ID,
-        content.KeybindDef {
-            id_hash: 0u64
-            name_off: 0u32
-            name_len: 0u32
-            category_off: 0u32
-            category_len: 0u32
-            default_key: 0u16
-            mod_mask: 0u16
-            context: content.KEYCTX_INGAME
-        },
+        DEFAULT_PING_MOUSE_BUTTON,
+        0u16,
+        content.KEYCTX_INGAME,
     )
     pack.add_keybind(
         MOD_ID,

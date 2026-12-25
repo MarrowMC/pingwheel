@@ -1,15 +1,8 @@
 namespace pingwheel
 
 // Team-context and team-color policy matching upstream `TeamContext`,
-// `TeamContextHandler`, `PingView.getTeamColor`, and `TeamColorMode`.
-//
-// `GAP-PW-01` boundary: Marrow's `snap-58fc9a0b` SDK does not yet expose
-// vanilla `PlayerTeam` membership, `TeamColor.rgb()`, or formatted
-// prefix/suffix on either `.Server` or `.Client` hooks. All pure routing and
-// coloring logic below is complete and unit-tested; `query_player_team_server`
-// and `query_player_team_client` intentionally return `TeamSnapshot.none()`
-// (no fake inference, fail-closed for `ChannelMode.TEAM_ONLY`) until
-// `WorldRead.player_team` lands in Marrow core.
+// `TeamContextHandler`, `PingView.getTeamColor`, and `TeamColorMode`,
+// backed by `marrow.WorldRead.player_team` on both server and client.
 
 /// Active team-grouping source matching upstream `TeamContext`.
 @derive(Copy, Eq)
@@ -22,6 +15,8 @@ pub enum TeamContext {
 
 /// Snapshot of one player's vanilla scoreboard team state.
 pub struct TeamSnapshot {
+    /// Whether the player is currently online/known on the querying side.
+    pub online: bool
     /// Whether the player currently belongs to a `PlayerTeam`.
     pub has_team: bool
     /// `xxh64(team.getName(), 0)` when `has_team` is `true`, else `0`.
@@ -30,13 +25,14 @@ pub struct TeamSnapshot {
     pub has_color: bool
     /// 24-bit `0x00RRGGBB` team color when `has_color` is `true`.
     pub color_rgb: u32
-    /// Optional `§`-formatted `PlayerTeam.formatNameForTeam` string (empty when unavailable).
+    /// `§`-formatted `PlayerTeam.formatNameForTeam` string (empty when unavailable).
     pub formatted_name: str
 }
 
-/// Returns an empty `TeamSnapshot` representing no team membership.
+/// Returns an empty `TeamSnapshot` representing an offline or teamless player.
 pub fn TeamSnapshot.none() -> TeamSnapshot {
     TeamSnapshot {
+        online: false
         has_team: false
         team_hash: 0u64
         has_color: false
@@ -116,12 +112,40 @@ pub fn label_uses_team_color(mode: TeamColorMode) -> bool {
     mode == TeamColorMode.Full || mode == TeamColorMode.LabelsOnly
 }
 
-/// Server-side `PlayerTeam` lookup (blocked on `GAP-PW-01`: returns `TeamSnapshot.none()`).
-pub fn query_player_team_server(_uuid: Uuid) -> TeamSnapshot {
-    TeamSnapshot.none()
+/// Queries vanilla scoreboard `PlayerTeam` state for `uuid` via `WorldRead.player_team`.
+/// Works on both `.Server` and `.Client` hooks (including remote players outside tracking range).
+pub fn query_player_team(uuid: Uuid) -> TeamSnapshot needs { marrow.WorldRead } {
+    if uuid.is_nil() {
+        return TeamSnapshot.none()
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let total: i64 = marrow.WorldRead.player_team(uuid.hi, uuid.lo, mut buf)
+    if total < marrow.PLAYER_TEAM_HDR_BYTES.to_i64() || total > marrow.PLAYER_TEAM_MAX_BYTES.to_i64() {
+        return TeamSnapshot.none()
+    }
+    let used: u64 = total.to_u64()
+    let .Some(info) = marrow.decode_player_team(buf[0u64..used]) else {
+        return TeamSnapshot.none()
+    }
+    let online: bool = (info.flags & marrow.PLAYER_TEAM_FLAG_ONLINE) != 0u32
+    let has_team: bool = (info.flags & marrow.PLAYER_TEAM_FLAG_HAS_TEAM) != 0u32
+    let has_color: bool = has_team && (info.flags & marrow.PLAYER_TEAM_FLAG_HAS_COLOR) != 0u32
+    TeamSnapshot {
+        online
+        has_team
+        team_hash: if has_team { info.team_name_hash } else { 0u64 }
+        has_color
+        color_rgb: if has_color { info.color_rgb & 0x00FF_FFFFu32 } else { 0x00FF_FFFFu32 }
+        formatted_name: info.formatted_name.clone()
+    }
 }
 
-/// Client-side `PlayerInfo.getTeam()` lookup (blocked on `GAP-PW-01`: returns `TeamSnapshot.none()`).
-pub fn query_player_team_client(_uuid: Uuid) -> TeamSnapshot {
-    TeamSnapshot.none()
+/// Server-side `PlayerTeam` lookup via `WorldRead.player_team`.
+pub fn query_player_team_server(uuid: Uuid) -> TeamSnapshot needs { marrow.WorldRead } {
+    query_player_team(uuid)
+}
+
+/// Client-side `PlayerInfo.getTeam()` lookup via `WorldRead.player_team`.
+pub fn query_player_team_client(uuid: Uuid) -> TeamSnapshot needs { marrow.WorldRead } {
+    query_player_team(uuid)
 }

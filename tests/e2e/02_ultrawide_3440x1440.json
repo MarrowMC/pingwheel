@@ -2,7 +2,7 @@
   "version": 1,
   "id": "02_ultrawide_3440x1440",
   "title": "Ping Wheel - Ultrawide 3440x1440 (guiScale 3)",
-  "description": "Verifies 21:9 ultrawide projection accuracy, near/far block pings, dropped item icon ping, off-screen indicator safe-zone clamping, and SettingsScreen layout at 3440x1440 guiScale 3.",
+  "description": "Verifies 21:9 ultrawide Gpu.camera_matrices() projection, aqua team color + formatted prefix + 8x8 player head, dropped item icon, diagonal off-screen arrow, and SettingsScreen Synced to Vanilla Team placeholder at 3440x1440 guiScale 3.",
   "mods": [
     "pingwheel"
   ],
@@ -22,6 +22,9 @@
     "Command failed (result=0): /difficulty ",
     "Command failed (result=0): /clear @p",
     "Command failed (result=0): /kill @e",
+    "Command failed (result=0): /effect ",
+    "Command failed (result=0): /team ",
+    "Command failed (result=0): /damage ",
     "Command failed (result=0): fill ",
     "Command failed (result=0): /setblock ",
     "Command failed (result=0): /tp ",
@@ -48,7 +51,7 @@
     "overrideHeight": 1440,
     "renderClouds": "false",
     "graphicsMode": 1,
-    "bobView": false,
+    "bobView": true,
     "fov": 70,
     "gamma": 0.7,
     "pauseOnLostFocus": false,
@@ -233,22 +236,6 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/setblock 0 64 6 minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 0 65 6 minecraft:diamond_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
         "type": "fill_blocks",
         "min": [
           -6,
@@ -261,46 +248,6 @@
           24
         ],
         "id": "minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock -6 67 24 minecraft:gold_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 5 64 9 minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 5 65 9 minecraft:emerald_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock 2 64 6 minecraft:oak_planks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/setblock -2 64 6 minecraft:oak_planks"
       }
     },
     {
@@ -383,7 +330,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 8
+        "frames": 6
       }
     }
   ],
@@ -401,6 +348,108 @@
       "value": null,
       "timeout_ms": 10000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 6 minecraft:deepslate_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 65 6 minecraft:diamond_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -6 67 24 minecraft:gold_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 5 64 9 minecraft:deepslate_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 5 65 9 minecraft:emerald_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 64 6 minecraft:oak_planks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -2 64 6 minecraft:oak_planks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/team add aqua"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/team modify aqua color aqua"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/team modify aqua prefix {\"text\":\"[AQ] \",\"color\":\"gold\"}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/team join aqua @p"
+      }
     },
     {
       "method": "POST",
@@ -604,6 +653,22 @@
     },
     {
       "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Tab",
+        "action": "down"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
       "path": "/wait",
       "body": {
         "frames": 6
@@ -627,14 +692,30 @@
       "method": "POST",
       "path": "/act",
       "body": {
+        "type": "key",
+        "key": "Tab",
+        "action": "up"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
         "type": "teleport",
         "pos": [
           0.5,
           64,
           0.5
         ],
-        "yaw": 110,
-        "pitch": 0,
+        "yaw": 150,
+        "pitch": -18,
         "dim": 0
       }
     },
@@ -716,13 +797,6 @@
       "path": "/wait",
       "body": {
         "frames": 8
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 6
       }
     },
     {

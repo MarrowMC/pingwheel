@@ -182,8 +182,8 @@ pub fn server_on_player_disconnect(mut srv: ServerState, player_id: u32, uuid_op
     }
 }
 
-priv fn send_sys_msg(player_id: u32, text: str) needs { marrow.WorldWrite } {
-    let _ok: bool = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_SYSTEM, text)
+priv fn send_sys_msg(player_id: u32, text: str) needs { marrow.Net } {
+    let _ok: bool = marrow.Net.send_system_message(player_id, marrow.MSG_KIND_SYSTEM, text)
 }
 
 priv fn is_online_player_uuid(target: Uuid, players: [u32], count: u64) -> bool needs { marrow.WorldRead } {
@@ -215,7 +215,7 @@ pub fn server_handle_channel_update_raw(
     sender_id: u32,
     payload: [u8],
     truncated: bool,
-) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+) needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     if sender_id == 0u32 {
         return
     }
@@ -261,7 +261,7 @@ pub fn server_handle_ping_raw(
     sender_id: u32,
     payload: [u8],
     truncated: bool,
-) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+) needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     if sender_id == 0u32 {
         return
     }
@@ -381,7 +381,7 @@ pub fn server_handle_ping_raw(
 }
 
 /// Drains queued C2S packets (`UpdateChannelC2s` first, then `PingLocationC2s`).
-pub fn server_drain_c2s(mut srv: ServerState) -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+pub fn server_drain_c2s(mut srv: ServerState) -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let buf: [u8; 640] = [0u8; 640]
     let total: u32 = 0u32
 
@@ -422,7 +422,7 @@ priv fn localize_channel_mode(mode: ChannelMode) -> str needs { marrow.Assets } 
     }
 }
 
-priv fn reply_server(sender_id: u32, body: str, is_error: bool) needs { marrow.WorldWrite } {
+priv fn reply_server(sender_id: u32, body: str, is_error: bool) needs { marrow.Net } {
     send_sys_msg(sender_id, with_mod_prefix(body, is_error))
 }
 
@@ -435,7 +435,7 @@ priv fn bool_word(v: bool) -> str {
 pub fn server_on_command(
     mut srv: ServerState,
     cmd: marrow.CommandEvent,
-) -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Assets, marrow.Save } {
+) -> bool needs { marrow.Core, marrow.Net, marrow.Assets, marrow.Save } {
     let parsed: ServerCmd = parse_server_command(cmd.text)
     if parsed is .Ignore {
         return false

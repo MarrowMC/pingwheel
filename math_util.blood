@@ -94,7 +94,7 @@ pub fn camera_forward(yaw_deg: f32, pitch_deg: f32) -> marrow.Vec3d {
 /// Builds Minecraft's right-handed column-major camera `viewRotationMatrix` from `(yaw_deg, pitch_deg)`.
 ///
 /// Camera looks down `-Z` in view space, `+X` is right, `+Y` is up.
-/// Note (`GAP-PW-05`): will be replaced by host-supplied `Gpu.camera_matrices()` once available.
+/// Used by tests and before the first live `Gpu.camera_matrices()` snapshot.
 @budget(max_heap_allocs: 0)
 pub fn build_view_rotation(yaw_deg: f32, pitch_deg: f32) -> Mat4f {
     let yaw: f64 = yaw_deg.to_f64() * DEG_TO_RAD
@@ -125,8 +125,7 @@ pub fn build_view_rotation(yaw_deg: f32, pitch_deg: f32) -> Mat4f {
 
 /// Builds a column-major perspective projection matrix from vertical `fov_deg` and `aspect`.
 ///
-/// Note (`GAP-PW-05`): excludes `bobHurt`, `bobView`, portal/nausea skew, and external `Gpu.set_fov`
-/// until `Gpu.camera_matrices()` is exposed by Marrow core.
+/// Used by tests and before the first live `Gpu.camera_matrices()` snapshot.
 @budget(max_heap_allocs: 0)
 pub fn build_perspective(fov_deg: f32, aspect: f32) -> Mat4f {
     let safe_fov: f64 = if std.f32.is_finite(fov_deg) && fov_deg >= 1.0f32 && fov_deg <= 179.0f32 {
@@ -239,19 +238,18 @@ pub fn calculate_angle_rect_intersection(angle_rad: f32, left_top: Vec2f, right_
     Vec2f { x: right_bottom.x, y: y.to_f32() + left_top.y }
 }
 
-/// Computes the nearest 90-degree `marrow.SPRITE_ROT_*` transform for `angle_rad` in Y-down space.
-///
-/// Used only as the temporary `Ui.sprite_ex` mapping for `arrow.png` while `GAP-PW-03`
-/// (arbitrary-angle 2D rotation in `MHP1`) is pending.
+/// Extracts the normalized world-space forward look vector (`-Z` axis) from a column-major
+/// `viewRotationMatrix`, returning `.None` when degenerate or non-finite.
 @budget(max_heap_allocs: 0)
-pub fn nearest_quarter_turn(angle_rad: f32) -> u8 {
-    let c: f64 = std.f64.cos(angle_rad.to_f64())
-    let s: f64 = std.f64.sin(angle_rad.to_f64())
-    if std.f64.abs(c) >= std.f64.abs(s) {
-        if c >= 0.0f64 { marrow.SPRITE_ROT_0 } else { marrow.SPRITE_ROT_180 }
-    } else {
-        if s >= 0.0f64 { marrow.SPRITE_ROT_90_CW } else { marrow.SPRITE_ROT_270_CW }
+pub fn view_forward(view_mat: Mat4f) -> Option<marrow.Vec3d> {
+    let fx: f64 = -view_mat.m[2u64].to_f64()
+    let fy: f64 = -view_mat.m[6u64].to_f64()
+    let fz: f64 = -view_mat.m[10u64].to_f64()
+    let len: f64 = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if !(len > 1.0e-6f64) || !std.f64.is_finite(len) {
+        return .None
     }
+    .Some(marrow.Vec3d { x: fx / len, y: fy / len, z: fz / len })
 }
 
 /// Clips segment `origin + t * dir` (`t` in `[0, max_dist]`, unit `dir`) against `[bb_min, bb_max]`.

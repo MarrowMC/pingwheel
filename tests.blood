@@ -141,6 +141,12 @@ test "mcnt_register_content_sounds_and_keybinds" {
     let v: [u8] = raw.view_of()
     assert content.count_of(v, content.TBL_SOUND) == 2u32
     assert content.count_of(v, content.TBL_KEYBIND) == 2u32
+    let .Some(kb_ping) = content.find_keybind(v, keybind_ping_hash()) else { assert false; return }
+    assert kb_ping.key_type == content.KEYTYPE_MOUSE
+    assert kb_ping.default_key == 5u16
+    let .Some(kb_set) = content.find_keybind(v, keybind_settings_hash()) else { assert false; return }
+    assert kb_set.key_type == content.KEYTYPE_KEYBOARD
+    assert kb_set.default_key == 0u16
     assert sound_ping_hash() != 0u64
     assert sound_lock_hash() != sound_ping_hash()
     assert keybind_ping_hash() != keybind_settings_hash()
@@ -355,13 +361,13 @@ test "projection_safe_zone_and_direction_indicator" {
     assert br.is_behind_camera()
     let .Some((edge_r, ang_r)) = compute_direction_indicator(br, sz) else { assert false; return }
     assert near_f32(edge_r.x, 635.0f32, 0.5f32)
-    assert nearest_quarter_turn(ang_r) == marrow.SPRITE_ROT_0
+    assert std.f32.abs(ang_r) < 0.35f32
 
     // Off-screen bottom respects safeZoneBottom = 60 -> y == 300.
     let .Some(dn) = world_to_screen(marrow.Vec3d { x: 0.0f64, y: 20.0f64, z: 10.0f64 }, cam, vm, pm, 640.0f32, 360.0f32) else { assert false; return }
     let .Some((edge_b, ang_b)) = compute_direction_indicator(dn, sz) else { assert false; return }
     assert near_f32(edge_b.y, 300.0f32, 0.5f32)
-    assert nearest_quarter_turn(ang_b) == marrow.SPRITE_ROT_90_CW
+    assert near_f32(ang_b, std.f32.PI * 0.5f32, 0.05f32)
 
     // Exact 90-degree right (depth == 0) still points right (no bogus inversion).
     let .Some(side) = world_to_screen(marrow.Vec3d { x: -10.0f64, y: 64.0f64, z: 0.0f64 }, cam, vm, pm, 640.0f32, 360.0f32) else { assert false; return }
@@ -416,8 +422,8 @@ test "vec3_coord_resolution_and_world_bounds" {
 
 test "team_routing_and_color_modes" {
     let none: TeamSnapshot = TeamSnapshot.none()
-    let red: TeamSnapshot = TeamSnapshot { has_team: true, team_hash: 1u64, has_color: true, color_rgb: 0x00FF_5555u32, formatted_name: "" }
-    let blue: TeamSnapshot = TeamSnapshot { has_team: true, team_hash: 2u64, has_color: true, color_rgb: 0x0055_55FFu32, formatted_name: "" }
+    let red: TeamSnapshot = TeamSnapshot { online: true, has_team: true, team_hash: 1u64, has_color: true, color_rgb: 0x00FF_5555u32, formatted_name: "" }
+    let blue: TeamSnapshot = TeamSnapshot { online: true, has_team: true, team_hash: 2u64, has_color: true, color_rgb: 0x0055_55FFu32, formatted_name: "" }
 
     assert should_deliver_default_channel(.Auto, red, red)
     assert !should_deliver_default_channel(.Auto, red, blue)
@@ -517,6 +523,7 @@ test "command_parsers_and_lang_formatting" {
     assert fmt_1("%s%%", "75") == "75%"
     assert fmt_2("Hold %2$$s (%1$$s)", "Tab", "List Players") == "Hold List Players (Tab)"
     assert strip_section_signs("§cbad§r") == "cbadr"
+    assert strip_formatting_codes("§c[RED] §#FF55AAAlice§r §x§0§0§F§F§0§0+§") == "[RED] Alice +"
 }
 
 test "server_routing_isolation_rate_limit_and_anti_exploit" {
@@ -1048,5 +1055,245 @@ test "client_ping_command_bounds_and_server_help_size" {
         let (h1, h2): (str, str) = format_server_help_parts()
         assert with_mod_prefix(h1, false).len() <= marrow.CLIENT_MSG_MAX_BYTES
         assert h2.len() <= marrow.CLIENT_MSG_MAX_BYTES
+    }
+}
+
+test "pillar_k_player_team_server_and_client_routing" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let p_alice: u32 = 1u32
+    let p_bob: u32 = 2u32
+    let p_carol: u32 = 3u32
+    let p_dave: u32 = 4u32
+    let z: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let _e1 = marrow.sim_add_player(sim, p_alice, 0i32, z)
+    let _e2 = marrow.sim_add_player(sim, p_bob, 0i32, z)
+    let _e3 = marrow.sim_add_player(sim, p_carol, 0i32, z)
+    let _e4 = marrow.sim_add_player(sim, p_dave, 0i32, z)
+    sim_set_player_uuid(sim, p_alice, 20u64, 1u64)
+    sim_set_player_uuid(sim, p_bob, 20u64, 2u64)
+    sim_set_player_uuid(sim, p_carol, 20u64, 3u64)
+    sim_set_player_uuid(sim, p_dave, 20u64, 4u64)
+
+    let red_h: u64 = std.hash.xxh64("red", 0u64)
+    let blue_h: u64 = std.hash.xxh64("blue", 0u64)
+    let team_fl: u32 = marrow.PLAYER_TEAM_FLAG_ONLINE | marrow.PLAYER_TEAM_FLAG_HAS_TEAM | marrow.PLAYER_TEAM_FLAG_HAS_COLOR
+    marrow.sim_set_player_team(sim, 20u64, 1u64, .Some(marrow.PlayerTeamInfo {
+        team_name_hash: red_h, color_rgb: 0x00FF_5555u32, flags: team_fl,
+        team_name: "red", prefix: "§c[R] ", suffix: "", formatted_name: "§c[R] Alice",
+    }))
+    marrow.sim_set_player_team(sim, 20u64, 2u64, .Some(marrow.PlayerTeamInfo {
+        team_name_hash: red_h, color_rgb: 0x00FF_5555u32, flags: team_fl,
+        team_name: "red", prefix: "§c[R] ", suffix: "", formatted_name: "§c[R] Bob",
+    }))
+    marrow.sim_set_player_team(sim, 20u64, 3u64, .Some(marrow.PlayerTeamInfo {
+        team_name_hash: blue_h, color_rgb: 0x0055_55FFu32, flags: team_fl,
+        team_name: "blue", prefix: "§9[B] ", suffix: "", formatted_name: "§9[B] Carol",
+    }))
+    marrow.sim_set_player_team(sim, 20u64, 4u64, .Some(marrow.PlayerTeamInfo {
+        team_name_hash: 0u64, color_rgb: 0x00FF_FFFFu32, flags: marrow.PLAYER_TEAM_FLAG_ONLINE,
+        team_name: "", prefix: "", suffix: "", formatted_name: "Dave",
+    }))
+
+    let srv: ServerState = ServerState.new()
+    let s2c: u64 = chan_ping_s2c()
+    let .Some(p_def) = encode_ping_c2s(PingLocationC2s {
+        channel: "", pos: marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 5.0f64 },
+        entity: .None, sequence: 1i32, dimension: 0i32,
+    }) else { assert false; return }
+
+    provide { marrow.SimHost(sim) } {
+        // AUTO: Alice (red) -> Alice + Bob only.
+        server_handle_ping_raw(mut srv, p_alice, p_def.view_of(), false)
+        let t_auto: Vec<u32> = sim_sent_targets_for(sim, s2c)
+        assert t_auto.len() == 2u64 && t_auto.contains(p_alice) && t_auto.contains(p_bob)
+        sim_clear_sent(sim)
+
+        // AUTO: Dave (teamless) -> Dave only.
+        server_handle_ping_raw(mut srv, p_dave, p_def.view_of(), false)
+        let t_dave: Vec<u32> = sim_sent_targets_for(sim, s2c)
+        assert t_dave.len() == 1u64 && t_dave.contains(p_dave)
+        sim_clear_sent(sim)
+
+        // TEAM_ONLY: Dave rejected, Alice -> Alice + Bob.
+        assert server_on_command(mut srv, marrow.CommandEvent { sender_id: p_alice, text: "pingwheel:server default_channel team_only", perm_level: 2u8 })
+        server_handle_ping_raw(mut srv, p_dave, p_def.view_of(), false)
+        assert sim_sent_count(sim) == 0u64
+        server_handle_ping_raw(mut srv, p_alice, p_def.view_of(), false)
+        let t_to: Vec<u32> = sim_sent_targets_for(sim, s2c)
+        assert t_to.len() == 2u64 && t_to.contains(p_alice) && t_to.contains(p_bob)
+        sim_clear_sent(sim)
+
+        // GLOBAL: Alice -> all 4.
+        assert server_on_command(mut srv, marrow.CommandEvent { sender_id: p_alice, text: "pingwheel:server default_channel global", perm_level: 2u8 })
+        server_handle_ping_raw(mut srv, p_alice, p_def.view_of(), false)
+        assert sim_sent_targets_for(sim, s2c).len() == 4u64
+        sim_clear_sent(sim)
+
+        // Client receives Alice's ping -> captures team color & formatted name.
+        let cli: ClientState = ClientState.new()
+        cli.in_world = true
+        cli.local_uuid = Uuid { hi: 20u64, lo: 1u64 }
+        assert client_accept_ping_packet(
+            mut cli,
+            PingLocationS2c {
+                channel: "", pos: marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 5.0f64 },
+                entity: .None, sequence: 1i32, dimension: 0i32, author: Uuid { hi: 20u64, lo: 1u64 },
+            },
+            z,
+            z,
+        )
+        assert cli.pings[0u64].team_rgba == 0xFF55_55FFu32
+        assert cli.pings[0u64].author_name == "§c[R] Alice"
+        assert cli.pings[0u64].has_author_info
+
+        // Opening settings refreshes self_team_ctx to VanillaTeam.
+        let _opened: bool = client_open_settings(mut cli, false, true)
+        assert cli.self_team_ctx == TeamContext.VanillaTeam
+    }
+}
+
+test "pillar_k_hud_head_pose_and_item_ex_rendering" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pc: marrow.HudPhaseContext = marrow.hud_phase_context_empty(marrow.HUD_PHASE_POST_HUD)
+    pc.gui_width = 640i32
+    pc.gui_height = 360i32
+    marrow.sim_set_hud_phase_context(sim, .Some(pc))
+
+    let me: Uuid = Uuid { hi: 7u64, lo: 8u64 }
+    let cam: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let cli: ClientState = ClientState.new()
+    cli.in_world = true
+    cli.local_uuid = me
+    cli.cfg.ping_size = 300i32
+    cli.cfg.correction_period_visible = true
+    cli.cfg.player_info_mode = .Always
+    cli.cfg.team_color_mode = .PingOnly
+
+    // 1. On-screen dropped item ping at 2m (scale = 2/2^0.3 * 0.5 * 3 = 2.437 -> 16*scale = 39px >= 18px!).
+    let p_item: PingView = PingView.from_packet(PingLocationS2c {
+        channel: "", pos: marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 2.0f64 },
+        entity: .None, sequence: 1i32, dimension: 0i32, author: me,
+    }, 1u64)
+    p_item.item_icon_key = prim.id_hash_full("minecraft:totem_of_undying")
+    p_item.team_rgba = 0xFF55_55FFu32
+    p_item.author_name = "§c[R] §#FF55AAAlice"
+    p_item.has_author_info = true
+
+    // 2. Off-screen diagonal behind-camera block ping (diamond + rotated arrow.png).
+    let p_off: PingView = PingView.from_packet(PingLocationS2c {
+        channel: "", pos: marrow.Vec3d { x: -10.0f64, y: 72.0f64, z: -10.0f64 },
+        entity: .None, sequence: 2i32, dimension: 0i32, author: me,
+    }, 2u64)
+    p_off.team_rgba = 0xFF55_55FFu32
+    p_off.has_author_info = true
+
+    client_add_or_replace_ping(mut cli, move p_item)
+    client_add_or_replace_ping(mut cli, move p_off)
+
+    provide { marrow.SimHost(sim) } {
+        let fv: FrameView = make_frame_view(cam, 0.0f32, 0.0f32, 640.0f32, 360.0f32, 10i64, 0.0f32)
+        client_update_pings(mut cli, fv)
+        render_overlay(cli, 640.0f32, 360.0f32, false)
+
+        // Inspect recorded MHP1 draws: balanced poses, item_ex exact size > 18 + 0.5 alpha white RGB, player head with HAT.
+        let (depth, pushes, pops, item_ok, head_cnt, head_ok): (u32, u64, u64, bool, u64, bool) =
+            std.sync.Shared.with_mutex<marrow.SimState, (u32, u64, u64, bool, u64, bool)>(sim, |mut s: marrow.SimState| -> (u32, u64, u64, bool, u64, bool) {
+                let pu: u64 = 0u64
+                let po: u64 = 0u64
+                let iok: bool = false
+                let want_fl: u8 = marrow.UI_ITEM_FLAG_EXACT_SIZE | marrow.UI_ITEM_FLAG_NO_DECORATIONS | marrow.UI_ITEM_FLAG_NO_POP
+                let i: u64 = 0u64
+                while i < s.hud_phase_draws.len() {
+                    let d: marrow.HudPhaseDraw = s.hud_phase_draws[i]
+                    if d.kind == marrow.HUD_PHASE_DRAW_PUSH_POSE { pu += 1u64 }
+                    if d.kind == marrow.HUD_PHASE_DRAW_POP_POSE { po += 1u64 }
+                    if d.kind == marrow.HUD_PHASE_DRAW_ITEM_EX {
+                        if d.rect.w > 30.0f32 && d.rgba == 0xFFFF_FF80u32 && d.flags == want_fl {
+                            iok = true
+                        }
+                    }
+                    i += 1u64
+                }
+                let hc: u64 = s.player_head_draws.len()
+                let hok: bool = hc == 1u64
+                    && s.player_head_draws[0u64].uuid_hi == 7u64
+                    && s.player_head_draws[0u64].flags == marrow.PLAYER_HEAD_FLAG_HAT
+                    && s.player_head_draws[0u64].tint_rgba == 0xFFFF_FF80u32
+                (s.hud_pose_depth, pu, po, iok, hc, hok)
+            })
+        assert depth == 0u32
+        assert pushes == 2u64 && pops == 2u64 // off-screen diamond + off-screen rotated arrow
+        assert item_ok
+        assert head_cnt == 1u64 && head_ok
+
+        // COMPACT draws head beside distance label; HOLD without Tab draws 0, with Tab draws 1; DISABLED draws 0.
+        marrow.sim_advance_frame(sim)
+        cli.cfg.player_info_mode = .Compact
+        render_overlay(cli, 640.0f32, 360.0f32, false)
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.player_head_draws.len() }) == 1u64
+
+        marrow.sim_advance_frame(sim)
+        cli.cfg.player_info_mode = .Hold
+        render_overlay(cli, 640.0f32, 360.0f32, false)
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.player_head_draws.len() }) == 0u64
+        render_overlay(cli, 640.0f32, 360.0f32, true)
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.player_head_draws.len() }) == 1u64
+
+        marrow.sim_advance_frame(sim)
+        cli.cfg.player_info_mode = .Disabled
+        render_overlay(cli, 640.0f32, 360.0f32, true)
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.player_head_draws.len() }) == 0u64
+    }
+}
+
+test "pillar_k_camera_matrices_and_raycast_visual_4096" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    marrow.sim_register_block_state(sim, 10u32, "minecraft:stone", true, marrow.BLOCK_KNOWN, 1.5f32, full_box)
+    marrow.sim_register_block_state(sim, 20u32, "minecraft:glass", true, marrow.BLOCK_KNOWN | marrow.BLOCK_VISUAL_EMPTY, 0.3f32, full_box)
+
+    let vm: Mat4f = build_view_rotation(90.0f32, 0.0f32)
+    let pm: Mat4f = build_perspective(30.0f32, 640.0f32 / 360.0f32) // zoomed FOV
+    marrow.sim_set_camera_matrices(sim, .Some(marrow.CameraMatrices {
+        cam_pos: marrow.Vec3d { x: 12.0f64, y: 80.0f64, z: -4.0f64 }
+        view: vm.m
+        proj: pm.m
+        partial_tick: 0.75f32
+        flags: marrow.CAM_MAT_VALID | marrow.CAM_MAT_HAS_BOB
+    }))
+
+    provide { marrow.SimHost(sim) } {
+        let fv: FrameView = build_frame_view(640.0f32, 360.0f32, 0.1f32, 0i32)
+        assert near_f64(fv.cam_pos.x, 12.0f64, 1.0e-9f64)
+        assert near_f32(fv.partial_tick, 0.75f32, 1.0e-6f32)
+        assert near_f32(fv.proj_mat.m[5u64], pm.m[5u64], 1.0e-6f32)
+        let .Some(fwd) = view_forward(fv.view_mat) else { assert false; return }
+        assert near_f64(fwd.x, -1.0f64, 1.0e-5f64) // yaw=90 faces West (-X)
+
+        // Glass at z=4, stone at z=1020 (> 512 legacy cap!).
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 4i32, 20u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 1020i32, 10u32)
+        let origin: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 65.5f64, z: 0.5f64 }
+        let south: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+
+        // Standing (RAYCAST_VISUAL): passes through glass at z=4 and hits stone at z=1020!
+        let .Some(h_stand) = trace_directional(0i32, origin, south, 2048.0f64, false, Uuid.nil()) else {
+            assert false
+            return
+        }
+        assert near_f64(h_stand.pos.z, 1020.0f64, 1.0e-4f64)
+
+        // Crouching (RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS): hits glass at z=4!
+        let .Some(h_crouch) = trace_directional(0i32, origin, south, 2048.0f64, true, Uuid.nil()) else {
+            assert false
+            return
+        }
+        assert near_f64(h_crouch.pos.z, 4.0f64, 1.0e-4f64)
     }
 }
