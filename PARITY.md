@@ -5,7 +5,8 @@
 - **Pinned commit:** `1ba955340c58264cb3bcf09934407d0fb797b5b5` (plus world-bounds fix `810e68b5361e59664d9efa6830ba1f1242c75227`)
 - **License:** MIT (blob `a0e67c59e256f7c3923124634d93acd228cc31b9`, preserved in `LICENSE-UPSTREAM`)
 - **Upstream resource namespace:** `pingwheel` (verified: renamed from `ping-wheel` in upstream `v1.12.0`)
-- **Target:** Standalone Marrow (`snap-0a721568`, `marrow 0.3.8` post-release / `v0.3.9+`, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`, Blood `0.0.22`), unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `v0.3.9+`), Blood `0.0.23`, unmodified vanilla Minecraft `26.4.1`
+- **Verified snapshot:** `snap-0a721568` (`marrow 0.3.8` post-release, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`)
 - **Capabilities:** `[.WorldRead, .Render, .Hud, .Input, .Assets, .Net, .Save]` (`0x000000000000107b`; no `.WorldWrite`)
 - **Status:** `SHIPPED` (`v0.0.1` pre-release; `59/59` applicable rows `done`, `0` `blocked`, `0` `todo`)
 
