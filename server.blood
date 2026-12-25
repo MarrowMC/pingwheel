@@ -1,0 +1,552 @@
+namespace pingwheel
+
+// Authoritative server-side ping routing, channel tracking, rate limiting,
+// anti-exploit validation, and `/pingwheel:server` command execution matching
+// upstream `CommonServer`, `ServerCore`, and `ServerCommandBuilder`.
+
+/// Per-player server-side channel subscription entry (bounded, HashDoS-free).
+pub struct PlayerChannel {
+    /// Player UUID.
+    pub uuid: Uuid
+    /// Last known entity ID (for cleanup on `on_player_leave` if UUID is already unmirrored).
+    pub player_id: u32
+    /// Non-empty channel name.
+    pub channel: str
+}
+
+/// Per-player server-side rate-limiter entry (bounded, HashDoS-free).
+@derive(Copy, Eq)
+pub struct PlayerRate {
+    /// Player UUID.
+    pub uuid: Uuid
+    /// Last known entity ID.
+    pub player_id: u32
+    /// Sliding-window rate limiter state.
+    pub limiter: RateLimiter
+}
+
+/// Authoritative server-side state (strictly isolated from `ClientState`).
+pub struct ServerState {
+    /// Active server configuration.
+    pub cfg: ServerConfig
+    /// Derived rate-limiter policy (kept in sync with `cfg`).
+    pub rate_policy: RatePolicy
+    /// Non-default channel subscriptions indexed by player UUID.
+    pub channels: Vec<PlayerChannel>
+    /// Per-player rate limiters indexed by player UUID.
+    pub rates: Vec<PlayerRate>
+}
+
+/// Maximum packets drained per channel per hook call (prevents tick-starvation floods).
+pub const MAX_C2S_DRAIN_PER_CALL: u32 = 128u32
+
+/// Maximum online players queried in one `WorldRead.player_list` call.
+pub const MAX_SERVER_PLAYERS: u64 = 512u64
+
+/// Returns a fresh `ServerState` with default `ServerConfig`.
+pub fn ServerState.new() -> ServerState {
+    let cfg: ServerConfig = ServerConfig.defaults()
+    let policy: RatePolicy = RatePolicy.from_config(cfg.ms_to_regenerate, cfg.rate_limit)
+    ServerState {
+        cfg
+        rate_policy: policy
+        channels: Vec.new<PlayerChannel>()
+        rates: Vec.new<PlayerRate>()
+    }
+}
+
+/// Applies `cfg` (validated) and refreshes `rate_policy`, matching `ServerCore.init()`.
+pub fn ServerState.apply_config(mut srv: ServerState, cfg: ServerConfig) {
+    let c: ServerConfig = cfg
+    c.validate()
+    srv.cfg = c
+    srv.rate_policy = RatePolicy.from_config(c.ms_to_regenerate, c.rate_limit)
+}
+
+/// Clears all transient per-player channel and rate-limiter entries.
+pub fn ServerState.reset_session(mut srv: ServerState) {
+    srv.channels.clear()
+    srv.rates.clear()
+}
+
+/// Returns the subscribed channel for `uuid` (`""` when on the default channel).
+pub fn ServerState.channel_of(srv: ServerState, uuid: Uuid) -> str {
+    let i: u64 = 0u64
+    while i < srv.channels.len() {
+        if srv.channels[i].uuid == uuid {
+            return srv.channels[i].channel.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Updates or removes `uuid`'s channel subscription (bounded to `MAX_TRACKED_PLAYERS`).
+pub fn ServerState.set_player_channel(mut srv: ServerState, uuid: Uuid, player_id: u32, channel: str) {
+    if channel.is_empty() {
+        let i: u64 = 0u64
+        while i < srv.channels.len() {
+            if srv.channels[i].uuid == uuid {
+                let last: u64 = srv.channels.len() - 1u64
+                if i != last {
+                    let mv_u: Uuid = srv.channels[last].uuid
+                    let mv_p: u32 = srv.channels[last].player_id
+                    let mv_c: str = srv.channels[last].channel.clone()
+                    srv.channels[i] = PlayerChannel { uuid: mv_u, player_id: mv_p, channel: move mv_c }
+                }
+                let _d = srv.channels.pop() catch { NotFound { .. } => { return } }
+                return
+            }
+            i += 1u64
+        }
+        return
+    }
+    let i: u64 = 0u64
+    while i < srv.channels.len() {
+        if srv.channels[i].uuid == uuid {
+            srv.channels[i].player_id = player_id
+            srv.channels[i].channel = channel.clone()
+            return
+        }
+        i += 1u64
+    }
+    if srv.channels.len() >= MAX_TRACKED_PLAYERS {
+        srv.channels[0u64] = PlayerChannel { uuid, player_id, channel: channel.clone() }
+        return
+    }
+    srv.channels.push(PlayerChannel { uuid, player_id, channel: channel.clone() })
+}
+
+/// Checks and consumes one ping usage for `uuid` at `now_ms`. Returns `true` if exceeded.
+pub fn ServerState.check_rate_exceeded(mut srv: ServerState, uuid: Uuid, player_id: u32, now_ms: i64) -> bool {
+    if srv.cfg.rate_limit <= 0i32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < srv.rates.len() {
+        if srv.rates[i].uuid == uuid {
+            srv.rates[i].player_id = player_id
+            let rl: RateLimiter = srv.rates[i].limiter
+            let exceeded: bool = rl.check_exceeded(srv.rate_policy, now_ms)
+            srv.rates[i].limiter = rl
+            return exceeded
+        }
+        i += 1u64
+    }
+    let rl: RateLimiter = RateLimiter.new()
+    let exceeded: bool = rl.check_exceeded(srv.rate_policy, now_ms)
+    if srv.rates.len() >= MAX_TRACKED_PLAYERS {
+        srv.rates[0u64] = PlayerRate { uuid, player_id, limiter: rl }
+    } else {
+        srv.rates.push(PlayerRate { uuid, player_id, limiter: rl })
+    }
+    exceeded
+}
+
+/// Removes disconnected player state by UUID (if non-nil) or `player_id`.
+pub fn server_on_player_disconnect(mut srv: ServerState, player_id: u32, uuid_opt: Option<Uuid>) {
+    let i: u64 = 0u64
+    while i < srv.channels.len() {
+        let hit: bool = match uuid_opt {
+            .Some(u) => srv.channels[i].uuid == u || (player_id != 0u32 && srv.channels[i].player_id == player_id),
+            .None => player_id != 0u32 && srv.channels[i].player_id == player_id,
+        }
+        if hit {
+            let last: u64 = srv.channels.len() - 1u64
+            if i != last {
+                let mv_u: Uuid = srv.channels[last].uuid
+                let mv_p: u32 = srv.channels[last].player_id
+                let mv_c: str = srv.channels[last].channel.clone()
+                srv.channels[i] = PlayerChannel { uuid: mv_u, player_id: mv_p, channel: move mv_c }
+            }
+            let _d = srv.channels.pop() catch { NotFound { .. } => { break } }
+        } else {
+            i += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < srv.rates.len() {
+        let hit: bool = match uuid_opt {
+            .Some(u) => srv.rates[j].uuid == u || (player_id != 0u32 && srv.rates[j].player_id == player_id),
+            .None => player_id != 0u32 && srv.rates[j].player_id == player_id,
+        }
+        if hit {
+            let last: u64 = srv.rates.len() - 1u64
+            if j != last {
+                srv.rates[j] = srv.rates[last]
+            }
+            let _d = srv.rates.pop() catch { NotFound { .. } => { break } }
+        } else {
+            j += 1u64
+        }
+    }
+}
+
+priv fn send_sys_msg(player_id: u32, text: str) needs { marrow.WorldWrite } {
+    let _ok: bool = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_SYSTEM, text)
+}
+
+priv fn is_online_player_uuid(target: Uuid, players: [u32], count: u64) -> bool needs { marrow.WorldRead } {
+    let i: u64 = 0u64
+    while i < count {
+        if marrow.WorldRead.player_uuid(players[i]) is .Some((hi, lo)) {
+            if hi == target.hi && lo == target.lo {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `target` entity tracking is allowed by `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn is_entity_tracking_allowed(cfg: ServerConfig, target_is_player: bool) -> bool {
+    if target_is_player {
+        cfg.player_tracking_enabled
+    } else {
+        cfg.other_entity_tracking_enabled
+    }
+}
+
+/// Handles one raw `UpdateChannelC2s` payload from `sender_id`.
+pub fn server_handle_channel_update_raw(
+    mut srv: ServerState,
+    sender_id: u32,
+    payload: [u8],
+    truncated: bool,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if sender_id == 0u32 {
+        return
+    }
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(sender_id) else {
+        return
+    }
+    let sender_uuid: Uuid = Uuid { hi, lo }
+    if sender_uuid.is_nil() {
+        return
+    }
+    if truncated {
+        let name: str = marrow.WorldRead.player_name(sender_id)
+        marrow.Core.log(.Warn, "invalid (oversized) channel update from ${name}")
+        send_sys_msg(sender_id, "§8[Ping-Wheel] §cChannel couldn't be updated\n§fMake sure your version matches the server's version: §d${MOD_VERSION}")
+        return
+    }
+    let .Some(pkt) = decode_update_channel_c2s(payload) else {
+        let name: str = marrow.WorldRead.player_name(sender_id)
+        marrow.Core.log(.Warn, "invalid channel update from ${name}")
+        send_sys_msg(sender_id, "§8[Ping-Wheel] §cChannel couldn't be updated\n§fMake sure your version matches the server's version: §d${MOD_VERSION}")
+        return
+    }
+    let name: str = marrow.WorldRead.player_name(sender_id)
+    if pkt.channel.is_empty() {
+        srv.set_player_channel(sender_uuid, sender_id, "")
+        marrow.Core.log(.Info, "Channel update: ${name} -> default")
+    } else {
+        let safe_ch: str = strip_section_signs(pkt.channel)
+        srv.set_player_channel(sender_uuid, sender_id, pkt.channel)
+        marrow.Core.log(.Info, "Channel update: ${name} -> \"${safe_ch}\"")
+    }
+}
+
+/// Handles one raw `PingLocationC2s` payload from `sender_id` with full server-side validation.
+///
+/// Enforces: valid non-nil sender UUID (author is never client-supplied), strict wire decoding
+/// (no NaN/Inf, no oversized channel, no trailing bytes), authoritative dimension match and
+/// world-bounds check, spectator gate, per-player rate limit, default-channel mode and team
+/// isolation, player vs non-player entity-tracking stripping, and same-dimension/same-channel
+/// recipient delivery.
+pub fn server_handle_ping_raw(
+    mut srv: ServerState,
+    sender_id: u32,
+    payload: [u8],
+    truncated: bool,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if sender_id == 0u32 {
+        return
+    }
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(sender_id) else {
+        return
+    }
+    let sender_uuid: Uuid = Uuid { hi, lo }
+    if sender_uuid.is_nil() {
+        return
+    }
+    if truncated {
+        let name: str = marrow.WorldRead.player_name(sender_id)
+        marrow.Core.log(.Warn, "invalid (oversized) ping location from ${name}")
+        send_sys_msg(sender_id, "§8[Ping-Wheel] §cUnable to send ping\n§fMake sure your version matches the server's version: §d${MOD_VERSION}")
+        return
+    }
+    let .Some(pkt) = decode_ping_c2s(payload) else {
+        let name: str = marrow.WorldRead.player_name(sender_id)
+        marrow.Core.log(.Warn, "invalid ping location from ${name}")
+        send_sys_msg(sender_id, "§8[Ping-Wheel] §cUnable to send ping\n§fMake sure your version matches the server's version: §d${MOD_VERSION}")
+        return
+    }
+
+    // Authoritative dimension check (rejects cross-dimension spoofing).
+    let sender_dim: i32 = marrow.WorldRead.player_dim(sender_id)
+    if pkt.dimension != sender_dim {
+        return
+    }
+    // Check dimension vertical world bounds when WorldInfo is mirrored.
+    if marrow.WorldRead.world_info(sender_dim) is .Some(wi) {
+        if !is_in_world_bounds(pkt.pos, wi.min_y, wi.height) {
+            return
+        }
+    }
+
+    // Spectator gate.
+    if !srv.cfg.allow_spectator_ping {
+        if marrow.WorldRead.player_vitals(sender_id) is .Some(v) {
+            if v.game_mode == marrow.GAME_MODE_SPECTATOR {
+                return
+            }
+        }
+    }
+
+    // Per-player rate limit.
+    let now_ms: i64 = monotonic_ns_to_ms(marrow.Core.monotonic_ns())
+    if srv.check_rate_exceeded(sender_uuid, sender_id, now_ms) {
+        return
+    }
+
+    let mode: ChannelMode = srv.cfg.default_channel_mode
+    let sender_team: TeamSnapshot = query_player_team_server(sender_uuid)
+    if pkt.channel.is_empty() && mode == ChannelMode.Disabled {
+        send_sys_msg(sender_id, "§8[Ping-Wheel] §eMust be in a channel to ping location\n§fUse §a/pingwheel channel§f to switch")
+        return
+    }
+    if pkt.channel.is_empty() && mode == ChannelMode.TeamOnly && !sender_team.has_team {
+        send_sys_msg(sender_id, "§8[Ping-Wheel] §eMust be in a team or channel to ping location\n§fUse §a/pingwheel channel§f to switch")
+        return
+    }
+
+    if srv.channel_of(sender_uuid) != pkt.channel {
+        srv.set_player_channel(sender_uuid, sender_id, pkt.channel)
+    }
+
+    let players: [u32; 512] = [0u32; 512]
+    let pcount_u32: u32 = marrow.WorldRead.player_list(mut players)
+    let pcount: u64 = if pcount_u32.to_u64() > MAX_SERVER_PLAYERS { MAX_SERVER_PLAYERS } else { pcount_u32.to_u64() }
+
+    let out_entity: Option<Uuid> = match pkt.entity {
+        .Some(target_u) => {
+            let is_player: bool = is_online_player_uuid(target_u, players, pcount)
+            if is_entity_tracking_allowed(srv.cfg, is_player) { .Some(target_u) } else { .None }
+        },
+        .None => .None,
+    }
+
+    let out_pkt: PingLocationS2c = PingLocationS2c {
+        channel: pkt.channel.clone()
+        pos: pkt.pos
+        entity: out_entity
+        sequence: pkt.sequence
+        dimension: sender_dim
+        author: sender_uuid
+    }
+    let .Some(encoded) = encode_ping_s2c(out_pkt) else {
+        return
+    }
+    let s2c_ch: u64 = chan_ping_s2c()
+
+    let i: u64 = 0u64
+    while i < pcount {
+        let pid: u32 = players[i]
+        i += 1u64
+        if pid == 0u32 {
+            continue
+        }
+        // Prevent cross-dimension ping packet leaks.
+        if marrow.WorldRead.player_dim(pid) != sender_dim {
+            continue
+        }
+        let .Some((rhi, rlo)) = marrow.WorldRead.player_uuid(pid) else {
+            continue
+        }
+        let ruuid: Uuid = Uuid { hi: rhi, lo: rlo }
+        if srv.channel_of(ruuid) != pkt.channel {
+            continue
+        }
+        if pkt.channel.is_empty() {
+            let rteam: TeamSnapshot = query_player_team_server(ruuid)
+            if !should_deliver_default_channel(mode, sender_team, rteam) {
+                continue
+            }
+        }
+        let _sent: bool = marrow.Net.send_player(pid, s2c_ch, encoded.view_of())
+    }
+}
+
+/// Drains queued C2S packets (`UpdateChannelC2s` first, then `PingLocationC2s`).
+pub fn server_drain_c2s(mut srv: ServerState) -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let buf: [u8; 640] = [0u8; 640]
+    let total: u32 = 0u32
+
+    let ch_upd: u64 = chan_update_channel_c2s()
+    let n: u32 = 0u32
+    while n < MAX_C2S_DRAIN_PER_CALL {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch_upd, mut buf) else {
+            break
+        }
+        let trunc: bool = plen.to_u64() > MAX_PACKET_BYTES
+        let used: u64 = if trunc { MAX_PACKET_BYTES } else { plen.to_u64() }
+        server_handle_channel_update_raw(mut srv, sender_id, buf[0u64..used], trunc)
+        n += 1u32
+        total += 1u32
+    }
+
+    let ch_ping: u64 = chan_ping_c2s()
+    n = 0u32
+    while n < MAX_C2S_DRAIN_PER_CALL {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch_ping, mut buf) else {
+            break
+        }
+        let trunc: bool = plen.to_u64() > MAX_PACKET_BYTES
+        let used: u64 = if trunc { MAX_PACKET_BYTES } else { plen.to_u64() }
+        server_handle_ping_raw(mut srv, sender_id, buf[0u64..used], trunc)
+        n += 1u32
+        total += 1u32
+    }
+    total
+}
+
+priv fn localize_channel_mode(mode: ChannelMode) -> str needs { marrow.Assets } {
+    match mode {
+        .Auto => localize_or("value.pingwheel.auto", "Auto"),
+        .Disabled => localize_or("value.pingwheel.disabled", "Disabled"),
+        .Global => localize_or("value.pingwheel.global", "Global"),
+        .TeamOnly => localize_or("value.pingwheel.team_only", "Team Only"),
+    }
+}
+
+priv fn reply_server(sender_id: u32, body: str, is_error: bool) needs { marrow.WorldWrite } {
+    send_sys_msg(sender_id, with_mod_prefix(body, is_error))
+}
+
+priv fn bool_word(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Executes `/pingwheel:server` on `HOOK_COMMAND_EXEC`, enforcing `perm_level >= 2`.
+/// Returns `true` when the command was claimed (caller also sets `Core.cancel_event()`).
+pub fn server_on_command(
+    mut srv: ServerState,
+    cmd: marrow.CommandEvent,
+) -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Assets, marrow.Save } {
+    let parsed: ServerCmd = parse_server_command(cmd.text)
+    if parsed is .Ignore {
+        return false
+    }
+    marrow.Core.cancel_event()
+    if cmd.perm_level < 2u8 {
+        reply_server(cmd.sender_id, "You do not have permission to use this command (level 2 required).", true)
+        return true
+    }
+    match parsed {
+        .Ignore => false,
+        .Help => {
+            let (p1, p2): (str, str) = format_server_help_parts()
+            reply_server(cmd.sender_id, p1, false)
+            send_sys_msg(cmd.sender_id, p2)
+            true
+        },
+        .DefaultChannelGet => {
+            let tmpl: str = localize_or("command.pingwheel.default_channel.get.response", "Current default channel mode: %s")
+            let val: str = "§e${localize_channel_mode(srv.cfg.default_channel_mode)}§r"
+            reply_server(cmd.sender_id, fmt_1(tmpl, val), false)
+            true
+        },
+        .DefaultChannelSet { raw_mode } => {
+            let .Some(m) = ChannelMode.parse(raw_mode) else {
+                let tmpl: str = localize_or("command.pingwheel.default_channel.set.reject", "Unknown mode, valid options are: %s")
+                reply_server(cmd.sender_id, fmt_1(tmpl, "auto | disabled | global | team_only"), true)
+                return true
+            }
+            let next: ServerConfig = srv.cfg
+            next.default_channel_mode = m
+            srv.apply_config(next)
+            save_server_config(srv.cfg)
+            let tmpl: str = localize_or("command.pingwheel.default_channel.set.response", "Set default channel mode to %s")
+            let val: str = "§e${localize_channel_mode(m)}§r"
+            reply_server(cmd.sender_id, fmt_1(tmpl, val), false)
+            true
+        },
+        .PlayerTrackingGet => {
+            let tmpl: str = localize_or("command.pingwheel.player_tracking.get.response", "Player tracking is currently: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${bool_word(srv.cfg.player_tracking_enabled)}§r"), false)
+            true
+        },
+        .PlayerTrackingSet { value } => {
+            let next: ServerConfig = srv.cfg
+            next.player_tracking_enabled = value
+            srv.apply_config(next)
+            save_server_config(srv.cfg)
+            let tmpl: str = localize_or("command.pingwheel.player_tracking.set.response", "Player tracking is now: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${bool_word(value)}§r"), false)
+            true
+        },
+        .OtherEntityTrackingGet => {
+            let tmpl: str = localize_or("command.pingwheel.other_entity_tracking.get.response", "Non-player entity tracking is currently: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${bool_word(srv.cfg.other_entity_tracking_enabled)}§r"), false)
+            true
+        },
+        .OtherEntityTrackingSet { value } => {
+            let next: ServerConfig = srv.cfg
+            next.other_entity_tracking_enabled = value
+            srv.apply_config(next)
+            save_server_config(srv.cfg)
+            let tmpl: str = localize_or("command.pingwheel.other_entity_tracking.set.response", "Non-player entity tracking is now: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${bool_word(value)}§r"), false)
+            true
+        },
+        .AllowSpectatorGet => {
+            let tmpl: str = localize_or("command.pingwheel.allow_spectator_ping.get.response", "Spectator pinging is currently: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${bool_word(srv.cfg.allow_spectator_ping)}§r"), false)
+            true
+        },
+        .AllowSpectatorSet { value } => {
+            let next: ServerConfig = srv.cfg
+            next.allow_spectator_ping = value
+            srv.apply_config(next)
+            save_server_config(srv.cfg)
+            let tmpl: str = localize_or("command.pingwheel.allow_spectator_ping.set.response", "Spectator pinging is now: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${bool_word(value)}§r"), false)
+            true
+        },
+        .RegenTimeGet => {
+            let tmpl: str = localize_or("command.pingwheel.regen_time.get.response", "Current time to regenerate: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${srv.cfg.ms_to_regenerate}§r"), false)
+            true
+        },
+        .RegenTimeSet { value } => {
+            let next: ServerConfig = srv.cfg
+            next.ms_to_regenerate = value
+            srv.apply_config(next)
+            save_server_config(srv.cfg)
+            let tmpl: str = localize_or("command.pingwheel.regen_time.set.response", "Set time to regenerate to %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${value}§r"), false)
+            true
+        },
+        .RateLimitGet => {
+            let tmpl: str = localize_or("command.pingwheel.rate_limit.get.response", "Current rate limit: %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${srv.cfg.rate_limit}§r"), false)
+            true
+        },
+        .RateLimitSet { value } => {
+            let next: ServerConfig = srv.cfg
+            next.rate_limit = value
+            srv.apply_config(next)
+            save_server_config(srv.cfg)
+            let tmpl: str = localize_or("command.pingwheel.rate_limit.set.response", "Set rate limit to %s")
+            reply_server(cmd.sender_id, fmt_1(tmpl, "§e${value}§r"), false)
+            true
+        },
+        .Invalid { message } => {
+            reply_server(cmd.sender_id, message, true)
+            true
+        },
+    }
+}

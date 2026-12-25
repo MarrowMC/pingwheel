@@ -1,0 +1,350 @@
+namespace pingwheel
+
+// 2D HUD-phase ping marker and off-screen direction indicator renderer,
+// matching upstream `OverlayRenderer`, `PingLocationRenderer`,
+// `DirectionIndicatorRenderer`, and `DrawContext`.
+//
+// Executed strictly inside `HOOK_HUD_PHASE` at `HUD_PHASE_POST_HUD` so all
+// draws replay onto Minecraft's `GuiGraphicsExtractor` behind `Screen` blur
+// (`PauseScreen`, `ChatScreen`), toasts, and `DebugScreenOverlay`, and hide
+// automatically when `F1` (`hud.isHidden()`) is active.
+
+/// Vanilla `Font.lineHeight` in unscaled logical GUI pixels.
+pub const VANILLA_LINE_HEIGHT: f32 = 9.0f32
+
+/// Off-screen cull margin for `PingLocationRenderer` in logical GUI pixels.
+priv const DRAW_CULL_MARGIN: f32 = 256.0f32
+
+/// `sqrt(2) * 2.5` = half-diagonal of upstream's `5x5` square rotated by 45 degrees.
+priv const DIAMOND_HALF_DIAG: f32 = 3.5355339f32
+
+/// Precomputed safe-zone geometry for `DirectionIndicatorRenderer`.
+@derive(Copy, Eq)
+pub struct SafeZone {
+    /// Full logical GUI viewport size.
+    pub screen: Vec2f
+    /// Top-left corner of the safe zone.
+    pub top_left: Vec2f
+    /// Bottom-right corner of the safe zone.
+    pub bottom_right: Vec2f
+    /// Half-extents of the safe zone (`(bottom_right - top_left) * 0.5`).
+    pub half_size: Vec2f
+}
+
+/// Computes `SafeZone` from `cfg` and logical viewport `(gui_w, gui_h)`.
+@budget(max_heap_allocs: 0)
+pub fn prepare_safe_zone(cfg: ClientConfig, gui_w: f32, gui_h: f32) -> SafeZone {
+    let tl_x: f32 = math.clamp_f32(cfg.safe_zone_left.to_f32(), 0.0f32, gui_w * 0.45f32)
+    let tl_y: f32 = math.clamp_f32(cfg.safe_zone_top.to_f32(), 0.0f32, gui_h * 0.45f32)
+    let br_x: f32 = math.clamp_f32(gui_w - cfg.safe_zone_right.to_f32(), tl_x + 2.0f32, gui_w)
+    let br_y: f32 = math.clamp_f32(gui_h - cfg.safe_zone_bottom.to_f32(), tl_y + 2.0f32, gui_h)
+    SafeZone {
+        screen: Vec2f { x: gui_w, y: gui_h }
+        top_left: Vec2f { x: tl_x, y: tl_y }
+        bottom_right: Vec2f { x: br_x, y: br_y }
+        half_size: Vec2f { x: (br_x - tl_x) * 0.5f32, y: (br_y - tl_y) * 0.5f32 }
+    }
+}
+
+/// Computes `(edge_pos, angle_rad)` for an off-screen ping, or `.None` when on screen.
+@budget(max_heap_allocs: 0)
+pub fn compute_direction_indicator(sp: ScreenPos, sz: SafeZone) -> Option<(Vec2f, f32)> {
+    let behind: bool = sp.is_behind_camera()
+    let zero: Vec2f = Vec2f { x: 0.0f32, y: 0.0f32 }
+    if !behind && sp.is_in_bounds(zero, sz.screen) {
+        return .None
+    }
+    let dx: f64 = (sp.x - sz.top_left.x - sz.half_size.x).to_f64()
+    let dy: f64 = (sp.y - sz.top_left.y - sz.half_size.y).to_f64()
+    // Flip when `depth < 0` (perspective divide inverted NDC sign). When `depth == 0`,
+    // `world_to_screen` kept un-divided clip XY so the direction is already un-inverted.
+    if sp.depth < 0.0f32 {
+        dx = -dx
+        dy = -dy
+    }
+    if std.f64.abs(dx) < 1.0e-6f64 && std.f64.abs(dy) < 1.0e-6f64 {
+        dy = 1.0f64
+    }
+    let angle: f32 = std.f64.atan2(dy, dx).to_f32()
+    let edge: Vec2f = calculate_angle_rect_intersection(angle, sz.top_left, sz.bottom_right)
+    .Some((edge, angle))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solid_style(rgba: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: rgba
+        rgba1: 0u32
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    }
+}
+
+/// Draws the default 45-degree diamond ping icon centered at `(cx, cy)` with `scale`.
+///
+/// Note (`GAP-PW-03`): emits non-overlapping horizontal `Ui.surface` strips approximating
+/// upstream's `rotateZ(PI/4)` `5x5` fill (uniform alpha when translucent). Replace with a
+/// single rotated `5x5` fill once `Ui.push_pose` / `Ui.pop_pose` lands in Marrow core.
+priv fn draw_default_diamond(cx: f32, cy: f32, scale: f32, rgba: u32) needs { marrow.Ui } {
+    if (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let r: f32 = DIAMOND_HALF_DIAG * scale
+    if !(r > 0.25f32) {
+        return
+    }
+    let slices_f: f32 = std.f32.floor(r * 4.0f32 + 0.5f32)
+    let slices: i32 = if slices_f < 5.0f32 {
+        5i32
+    } else if slices_f > 19.0f32 {
+        19i32
+    } else {
+        let s: i32 = slices_f.to_i32()
+        if (s % 2i32) == 0i32 { s + 1i32 } else { s }
+    }
+    let total_h: f32 = r * 2.0f32
+    let sh: f32 = total_h / slices.to_f32()
+    let st: marrow.SurfaceStyle = solid_style(rgba)
+    let i: i32 = 0i32
+    while i < slices {
+        let y0: f32 = cy - r + i.to_f32() * sh
+        let ym: f32 = y0 + sh * 0.5f32
+        let half_w: f32 = r - std.f32.abs(ym - cy)
+        if half_w > 0.05f32 {
+            marrow.Ui.surface(marrow.rect(cx - half_w, y0, half_w * 2.0f32, sh), st)
+        }
+        i += 1i32
+    }
+}
+
+priv fn draw_centered_sprite(
+    sprite_key: u64,
+    src_w: f32,
+    src_h: f32,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    tint_rgba: u32,
+    transform: u8,
+) needs { marrow.Ui } {
+    if !(size > 0.0f32) || (tint_rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let half: f32 = size * 0.5f32
+    let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, src_w, src_h)
+    let dst: marrow.Rect = marrow.rect(cx - half, cy - half, size, size)
+    let _ok: bool = marrow.Ui.sprite_ex(sprite_key, src, dst, tint_rgba, transform)
+}
+
+priv fn draw_ping_icon(
+    cli: ClientState,
+    ping: PingView,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    base_rgba: u32,
+    opacity: f32,
+) needs { marrow.Ui } {
+    let color: u32 = apply_opacity_rgba(base_rgba, opacity)
+    if (color & 0xFFu32) == 0u32 {
+        return
+    }
+    if ping.item_icon_key != 0u64 && cli.cfg.item_icon_visible {
+        // Note (`GAP-PW-07`): `Ui.item` in `MHP1` currently clamps `>= 18x18` to `16x16`
+        // and does not yet apply `opacity < 1.0`, `NO_DECORATIONS`, or `NO_POP`.
+        let sz: f32 = 16.0f32 * scale
+        let half: f32 = sz * 0.5f32
+        let iv: marrow.ItemView = marrow.ItemView {
+            id: ""
+            nbt_hash: 0u64
+            count: 1u32
+            max_damage: 0u32
+            damage: 0u32
+            cooldown01: 0.0f32
+            glint: ping.item_glint
+            is_fluid: false
+            key: ping.item_icon_key
+            count_i64: 0i64
+        }
+        marrow.Ui.item("pingwheel.ping.item", iv, marrow.rect(cx - half, cy - half, sz, sz))
+        return
+    }
+    if cli.has_custom_ping_tex {
+        draw_centered_sprite(
+            tex_ping_hash(),
+            cli.custom_ping_w,
+            cli.custom_ping_h,
+            cx,
+            cy,
+            12.0f32 * scale,
+            color,
+            marrow.SPRITE_ROT_0,
+        )
+        return
+    }
+    draw_default_diamond(cx, cy, scale, color)
+}
+
+/// Draws a scaled translucent label matching upstream `DrawContext.renderLabel`.
+///
+/// Note (`GAP-PW-02`): `show_head` reserves space for and draws the 8x8 player skin face + hat
+/// once `Ui.player_head` lands in Marrow core. Currently omitted (no fake placeholder box).
+priv fn draw_label(
+    id: str,
+    text: str,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    y_offset: f32,
+    text_rgba: u32,
+    opacity: f32,
+    rich: bool,
+) needs { marrow.Ui } {
+    if text.is_empty() || !(scale > 0.0f32) {
+        return
+    }
+    let flags: u8 = if rich { marrow.GLYPH_FLAG_RICH } else { 0u8 }
+    let extra_w: f32 = 0.0f32
+    let measured: f32 = marrow.Ui.measure_text(text, 0u8, 1.0f32, flags)
+    let text_w: f32 = measured + extra_w
+    let text_h: f32 = VANILLA_LINE_HEIGHT
+    let ox: f32 = -text_w * 0.5f32
+    let oy: f32 = -text_h * 0.5f32 + text_h * y_offset
+
+    let bg_rgba: u32 = apply_opacity_rgba(COLOR_SHADOW_BLACK_RGBA, opacity)
+    let fg_rgba: u32 = apply_opacity_rgba(text_rgba, opacity)
+
+    let bg_r: marrow.Rect = marrow.rect(
+        cx + (ox - 2.0f32) * scale,
+        cy + (oy - 2.0f32) * scale,
+        (text_w + 3.0f32) * scale,
+        (text_h + 2.0f32) * scale,
+    )
+    marrow.Ui.surface(bg_r, solid_style(bg_rgba))
+    marrow.Ui.glyph_run(
+        id,
+        text,
+        cx + (ox + extra_w) * scale,
+        cy + oy * scale,
+        0u8,
+        scale,
+        fg_rgba,
+        flags | marrow.GLYPH_FLAG_NO_NODE,
+    )
+}
+
+priv fn draw_direction_indicator(
+    cli: ClientState,
+    ping: PingView,
+    sp: ScreenPos,
+    sz: SafeZone,
+    opacity: f32,
+) needs { marrow.Ui } {
+    let .Some((edge, angle)) = compute_direction_indicator(sp, sz) else {
+        return
+    }
+    let ping_scale: f32 = ping.scale
+    let ping_size: f32 = cli.cfg.ping_size.to_f32() / 100.0f32
+    let ping_color: u32 = resolve_ping_rgba(cli.cfg.team_color_mode, ping.team_rgba)
+
+    let a: f64 = angle.to_f64()
+    let ca: f32 = std.f64.cos(a).to_f32()
+    let sa: f32 = std.f64.sin(a).to_f32()
+    // `cos(angle + PI) = -cos(angle)`, `sin(angle + PI) = -sin(angle)`.
+    let icon_x: f32 = edge.x - ca * 12.0f32 * ping_scale
+    let icon_y: f32 = edge.y - sa * 12.0f32 * ping_scale
+    draw_ping_icon(cli, ping, icon_x, icon_y, ping_scale, ping_color, opacity)
+
+    // Upstream: rotateZ(angle); scale(pingSize * 0.25); translate(-5, 0); renderTexture(arrow, 10).
+    // Note (`GAP-PW-03`): uses nearest 90-degree quarter-turn until arbitrary-angle 2D rotation lands.
+    let arrow_scale: f32 = ping_size * 0.25f32
+    let arrow_size: f32 = 10.0f32 * arrow_scale
+    let arrow_x: f32 = edge.x - ca * 5.0f32 * arrow_scale
+    let arrow_y: f32 = edge.y - sa * 5.0f32 * arrow_scale
+    let arrow_color: u32 = apply_opacity_rgba(ping_color, opacity)
+    let rot: u8 = nearest_quarter_turn(angle)
+    draw_centered_sprite(tex_arrow_hash(), TEX_ARROW_PX, TEX_ARROW_PX, arrow_x, arrow_y, arrow_size, arrow_color, rot)
+}
+
+priv fn draw_ping_location(
+    cli: ClientState,
+    ping: PingView,
+    sp: ScreenPos,
+    gui_w: f32,
+    gui_h: f32,
+    opacity: f32,
+    player_list_held: bool,
+) needs { marrow.Ui } {
+    if sp.x < -DRAW_CULL_MARGIN || sp.x > gui_w + DRAW_CULL_MARGIN
+        || sp.y < -DRAW_CULL_MARGIN || sp.y > gui_h + DRAW_CULL_MARGIN
+    {
+        return
+    }
+    let scale: f32 = ping.scale
+    let dist_color: u32 = resolve_label_rgba(cli.cfg.team_color_mode, ping.team_rgba)
+    let ping_color: u32 = resolve_ping_rgba(cli.cfg.team_color_mode, ping.team_rgba)
+
+    let dist_num: str = format_distance_1dp(ping.distance)
+    let dist_text: str = fmt_1(cli.unit_meters_tmpl, dist_num)
+    draw_label("pingwheel.ping.dist", dist_text, sp.x, sp.y, scale, -1.5f32, dist_color, opacity, false)
+
+    if cli.target_uid != 0u64 && ping.uid == cli.target_uid {
+        let icon_h: u64 = if ping.is_permanent(cli.cfg) { tex_cross_hash() } else { tex_lock_hash() }
+        draw_centered_sprite(icon_h, TEX_ICON_PX, TEX_ICON_PX, sp.x, sp.y, 12.0f32 * scale, ping_color, marrow.SPRITE_ROT_0)
+    } else {
+        draw_ping_icon(cli, ping, sp.x, sp.y, scale, ping_color, opacity)
+    }
+
+    let show_verbose: bool = cli.cfg.player_info_mode == PlayerInfoMode.Always
+        || (cli.cfg.player_info_mode == PlayerInfoMode.Hold && player_list_held)
+    if show_verbose && ping.has_author_info && !ping.author_name.is_empty() {
+        let use_team: bool = label_uses_team_color(cli.cfg.team_color_mode)
+        let label_text: str = if use_team {
+            ping.author_name.clone()
+        } else {
+            strip_section_signs(ping.author_name)
+        }
+        draw_label("pingwheel.ping.author", label_text, sp.x, sp.y, scale, 1.75f32, COLOR_WHITE_RGBA, opacity, use_team)
+    }
+}
+
+/// Renders all visible active pings and off-screen direction indicators for the current frame.
+pub fn render_overlay(
+    cli: ClientState,
+    gui_w: f32,
+    gui_h: f32,
+    player_list_held: bool,
+) needs { marrow.Ui } {
+    if !cli.in_world || cli.pings.is_empty() || !(gui_w > 0.0f32) || !(gui_h > 0.0f32) {
+        return
+    }
+    let show_dir: bool = cli.cfg.direction_indicator_visible
+    let sz: SafeZone = prepare_safe_zone(cli.cfg, gui_w, gui_h)
+
+    let i: u64 = 0u64
+    while i < cli.pings.len() {
+        let p: view PingView = cli.pings[i]
+        i += 1u64
+        if p.dimension != cli.dimension {
+            continue
+        }
+        let .Some(sp) = p.screen_pos else {
+            continue
+        }
+        let behind: bool = sp.is_behind_camera()
+        if behind && !show_dir {
+            continue
+        }
+        let opacity: f32 = p.opacity(cli.cfg, cli.local_uuid)
+        if show_dir {
+            draw_direction_indicator(cli, p, sp, sz, opacity)
+        }
+        if !behind {
+            draw_ping_location(cli, p, sp, gui_w, gui_h, opacity, player_list_held)
+        }
+    }
+}

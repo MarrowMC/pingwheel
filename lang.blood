@@ -1,0 +1,95 @@
+namespace pingwheel
+
+// Localization lookup and safe `%s` / `%%` template formatting matching
+// upstream `LanguageUtils`.
+
+/// Looks up `key` via `marrow.Assets.localize`, returning `fallback` when absent or invalid.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let h: u64 = prim.id_hash_full(key)
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u32 = marrow.Assets.localize(h, mut buf)
+    if n == 0u32 {
+        return fallback.clone()
+    }
+    let len: u64 = if n.to_u64() <= 512u64 { n.to_u64() } else { 512u64 }
+    let s: str = std.text.from_utf8_slice(buf[0u64..len]) catch {
+        std.Malformed { .. } => { return fallback.clone() }
+    }
+    if s.is_empty() || s == key {
+        return fallback.clone()
+    }
+    s
+}
+
+/// Replaces `%s` placeholders (up to 2) and unescapes `%%` to `%` in `tmpl`.
+pub fn fmt_2(tmpl: str, a0: str, a1: str) -> str {
+    let raw: [u8] = tmpl
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + a0.len() + a1.len())
+    let idx: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '%' && i + 1u64 < raw.len() {
+            let nxt: u8 = raw[i + 1u64]
+            if nxt == '%' {
+                out.push_byte('%')
+                i += 2u64
+                continue
+            }
+            if nxt == 's' {
+                if idx == 0u32 {
+                    out.push_str(a0)
+                } else if idx == 1u32 {
+                    out.push_str(a1)
+                }
+                idx += 1u32
+                i += 2u64
+                continue
+            }
+            if i + 3u64 < raw.len() && raw[i + 2u64] == '$' && raw[i + 3u64] == 's' {
+                if nxt == '1' {
+                    out.push_str(a0)
+                    i += 4u64
+                    continue
+                }
+                if nxt == '2' {
+                    out.push_str(a1)
+                    i += 4u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+/// Replaces the first `%s` placeholder and unescapes `%%` to `%` in `tmpl`.
+pub fn fmt_1(tmpl: str, a0: str) -> str {
+    fmt_2(tmpl, a0, "")
+}
+
+/// Prepends the dark-gray `[Ping-Wheel] ` prefix and resets color to white (or red on error).
+pub fn with_mod_prefix(body: str, is_error: bool) -> str {
+    if is_error {
+        "§8${MOD_PREFIX}§c${body}"
+    } else {
+        "§8${MOD_PREFIX}§r${body}"
+    }
+}
+
+/// Strips legacy `§` formatting markers from untrusted user text before embedding in chat feedback.
+pub fn strip_section_signs(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0xC2u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 0xA7u8 {
+            i += 2u64
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}

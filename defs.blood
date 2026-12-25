@@ -1,0 +1,291 @@
+namespace pingwheel
+
+// Declarative constants, resource identifiers, and `MCNT` content registrations
+// for the unofficial Marrow port of Ping Wheel (v1.13.1, MIT).
+
+/// Canonical mod identifier and upstream resource namespace (renamed from `ping-wheel` in v1.12.0).
+pub const MOD_ID: str = "pingwheel"
+
+/// Ported mod version string displayed in server mismatch notices.
+pub const MOD_VERSION: str = "0.0.1"
+
+/// Upstream Ping Wheel version tracked by this port.
+pub const UPSTREAM_VERSION: str = "1.13.1"
+
+/// Chat prefix matching upstream `Global.MOD_PREFIX`.
+pub const MOD_PREFIX: str = "[Ping-Wheel] "
+
+/// Local `MarrowScreen` identifier for `SettingsScreen` (`"PW"`).
+pub const SETTINGS_SCREEN_ID: u16 = 0x5057u16
+
+/// Ticks per second used for ping duration and correction-period math.
+pub const TPS: i32 = 20i32
+
+/// Maximum configurable ping duration in seconds; values `>= 60` are permanent (infinite).
+pub const MAX_PING_DURATION: i32 = 60i32
+
+/// Maximum configurable ping distance in blocks; values `>= 2048` are unlimited (infinite).
+pub const MAX_PING_DISTANCE: i32 = 2048i32
+
+/// Minimum configurable ping size percentage.
+pub const MIN_PING_SIZE: i32 = 40i32
+
+/// Maximum configurable ping size percentage.
+pub const MAX_PING_SIZE: i32 = 300i32
+
+/// Minimum configurable correction period in tenths of a second (`0.1s`).
+pub const MIN_CORRECTION_TENTHS: i32 = 1i32
+
+/// Maximum configurable correction period in tenths of a second (`5.0s`, infinite).
+pub const MAX_CORRECTION_TENTHS: i32 = 50i32
+
+/// Maximum configurable correction period in seconds; values `>= 5.0` stay correctable indefinitely.
+pub const MAX_CORRECTION_PERIOD: f32 = 5.0f32
+
+/// Maximum channel name length in Unicode scalar values (matching upstream `MAX_CHANNEL_LENGTH`).
+pub const MAX_CHANNEL_LENGTH: u64 = 128u64
+
+/// Maximum UTF-8 byte length of a 128-character channel name.
+pub const MAX_CHANNEL_BYTES: u64 = 512u64
+
+/// Maximum active pings retained simultaneously on a client (memory DoS guard).
+pub const MAX_ACTIVE_PINGS: u64 = 256u64
+
+/// Maximum per-player channel or rate-limiter entries retained on a server.
+pub const MAX_TRACKED_PLAYERS: u64 = 4096u64
+
+/// Maximum per-server channel entries persisted in `serverChannels`.
+pub const MAX_SERVER_CHANNELS: u64 = 256u64
+
+/// Vanilla horizontal world-bounds limit (`Level.MAX_LEVEL_SIZE`).
+pub const MAX_WORLD_HORIZ: i64 = 30_000_000i64
+
+/// Hard vertical coordinate sanity bound when no dimension `WorldInfo` is available.
+pub const MAX_WORLD_VERT_ABS: f64 = 20_000_000.0f64
+
+/// Full namespaced identifier for the ping alert sound event.
+pub const SOUND_PING_ID: str = "pingwheel:ping"
+
+/// Subtitle translation key for `pingwheel:ping`.
+pub const SOUND_PING_SUBTITLE: str = "subtitles.pingwheel.ping"
+
+/// Full namespaced identifier for the ping lock sound event.
+pub const SOUND_LOCK_ID: str = "pingwheel:lock"
+
+/// Subtitle translation key for `pingwheel:lock`.
+pub const SOUND_LOCK_SUBTITLE: str = "subtitles.pingwheel.lock"
+
+/// Full namespaced identifier for the ping location keybind (`key.pingwheel.ping_location`).
+pub const KEYBIND_PING_ID: str = "pingwheel:ping_location"
+
+/// Vanilla `KeyMapping.getName()` for the ping location keybind.
+pub const KEYBIND_PING_NAME: str = "key.pingwheel.ping_location"
+
+/// Full namespaced identifier for the open settings keybind (`key.pingwheel.open_settings`).
+pub const KEYBIND_SETTINGS_ID: str = "pingwheel:open_settings"
+
+/// Vanilla `KeyMapping.getName()` for the open settings keybind.
+pub const KEYBIND_SETTINGS_NAME: str = "key.pingwheel.open_settings"
+
+/// `KeyMapping.Category` identifier (`key.category.pingwheel.name`).
+pub const KEYBIND_CATEGORY_ID: str = "pingwheel:name"
+
+/// Vanilla `KeyMapping.getName()` for Pick Block (`Options.keyPickItem`).
+pub const VANILLA_KEY_PICK_ITEM: str = "key.pickItem"
+
+/// Vanilla `KeyMapping.getName()` for List Players (`Options.keyPlayerList`).
+pub const VANILLA_KEY_PLAYER_LIST: str = "key.playerlist"
+
+/// Resource identifier for the custom ping icon override sentinel (`1x1` by default).
+pub const TEX_PING_ID: str = "pingwheel:textures/ping.png"
+
+/// Resource identifier for the lock hover icon (`15x15`).
+pub const TEX_LOCK_ID: str = "pingwheel:textures/lock.png"
+
+/// Resource identifier for the remove/cross hover icon (`15x15`).
+pub const TEX_CROSS_ID: str = "pingwheel:textures/cross.png"
+
+/// Resource identifier for the off-screen direction indicator arrow (`64x64`).
+pub const TEX_ARROW_ID: str = "pingwheel:textures/arrow.png"
+
+/// Native width and height in pixels of `lock.png` and `cross.png`.
+pub const TEX_ICON_PX: f32 = 15.0f32
+
+/// Native width and height in pixels of `arrow.png`.
+pub const TEX_ARROW_PX: f32 = 64.0f32
+
+/// Network channel name for `PingLocationC2s` (matching upstream `PACKET_ID`).
+pub const CHAN_PING_C2S: str = "ping-wheel-c2s:ping-location"
+
+/// Network channel name for `UpdateChannelC2s` (matching upstream `PACKET_ID`).
+pub const CHAN_UPDATE_CHANNEL_C2S: str = "ping-wheel-c2s:update-channel"
+
+/// Network channel name for `PingLocationS2c` (matching upstream `PACKET_ID`).
+pub const CHAN_PING_S2C: str = "ping-wheel-s2c:ping-location"
+
+/// Packed `0xRRGGBBAA` opaque white.
+pub const COLOR_WHITE_RGBA: u32 = 0xFFFF_FFFFu32
+
+/// Packed `0xRRGGBBAA` translucent label plate (`ARGB(64, 0, 0, 0)`).
+pub const COLOR_SHADOW_BLACK_RGBA: u32 = 0x0000_0040u32
+
+/// Returns `xxh64("pingwheel:ping", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn sound_ping_hash() -> u64 {
+    prim.id_hash_full(SOUND_PING_ID)
+}
+
+/// Returns `xxh64("pingwheel:lock", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn sound_lock_hash() -> u64 {
+    prim.id_hash_full(SOUND_LOCK_ID)
+}
+
+/// Returns `xxh64("pingwheel:ping_location", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_ping_hash() -> u64 {
+    prim.id_hash_full(KEYBIND_PING_ID)
+}
+
+/// Returns `xxh64("key.pingwheel.ping_location", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_ping_name_hash() -> u64 {
+    prim.id_hash_full(KEYBIND_PING_NAME)
+}
+
+/// Returns `xxh64("pingwheel:open_settings", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn keybind_settings_hash() -> u64 {
+    prim.id_hash_full(KEYBIND_SETTINGS_ID)
+}
+
+/// Returns `xxh64("key.pickItem", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn key_pick_item_hash() -> u64 {
+    prim.id_hash_full(VANILLA_KEY_PICK_ITEM)
+}
+
+/// Returns `xxh64("key.playerlist", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn key_player_list_hash() -> u64 {
+    prim.id_hash_full(VANILLA_KEY_PLAYER_LIST)
+}
+
+/// Returns `xxh64("minecraft:item", 0)` for identifying dropped `ItemEntity` instances.
+@budget(max_heap_allocs: 0)
+pub fn entity_item_type_hash() -> u64 {
+    prim.id_hash_full("minecraft:item")
+}
+
+/// Returns `xxh64("pingwheel:textures/ping.png", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn tex_ping_hash() -> u64 {
+    prim.id_hash_full(TEX_PING_ID)
+}
+
+/// Returns `xxh64("pingwheel:textures/lock.png", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn tex_lock_hash() -> u64 {
+    prim.id_hash_full(TEX_LOCK_ID)
+}
+
+/// Returns `xxh64("pingwheel:textures/cross.png", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn tex_cross_hash() -> u64 {
+    prim.id_hash_full(TEX_CROSS_ID)
+}
+
+/// Returns `xxh64("pingwheel:textures/arrow.png", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn tex_arrow_hash() -> u64 {
+    prim.id_hash_full(TEX_ARROW_ID)
+}
+
+/// Returns the `marrow.Net` channel hash for `PingLocationC2s`.
+@budget(max_heap_allocs: 0)
+pub fn chan_ping_c2s() -> u64 {
+    marrow.channel_hash(CHAN_PING_C2S)
+}
+
+/// Returns the `marrow.Net` channel hash for `UpdateChannelC2s`.
+@budget(max_heap_allocs: 0)
+pub fn chan_update_channel_c2s() -> u64 {
+    marrow.channel_hash(CHAN_UPDATE_CHANNEL_C2S)
+}
+
+/// Returns the `marrow.Net` channel hash for `PingLocationS2c`.
+@budget(max_heap_allocs: 0)
+pub fn chan_ping_s2c() -> u64 {
+    marrow.channel_hash(CHAN_PING_S2C)
+}
+
+/// Registers declarative `MCNT` sound events and keybinds harvested by `marrow fuse --compile`.
+///
+/// Note on `GAP-PW-04`: `content.KeybindDef` only encodes keyboard GLFW defaults on this SDK
+/// snapshot, so `pingwheel:ping_location` registers with `default_key: 0` (unbound) until
+/// `TBL_KEYBIND` supports `KEY_TYPE_MOUSE` (`MOUSE_BUTTON_5 = 5`). Players can still bind
+/// `key.mouse.5` (or any key/button) in Controls or `options.txt`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_sound(
+        MOD_ID,
+        "ping",
+        SOUND_PING_SUBTITLE,
+        content.SoundDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            subtitle_off: 0u32
+            subtitle_len: 0u32
+            volume: 1.0f32
+            pitch: 1.0f32
+            range: 0.0f32
+            flags: 0u32
+        },
+    )
+    pack.add_sound(
+        MOD_ID,
+        "lock",
+        SOUND_LOCK_SUBTITLE,
+        content.SoundDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            subtitle_off: 0u32
+            subtitle_len: 0u32
+            volume: 1.0f32
+            pitch: 1.0f32
+            range: 0.0f32
+            flags: 0u32
+        },
+    )
+    pack.add_keybind(
+        MOD_ID,
+        "ping_location",
+        KEYBIND_CATEGORY_ID,
+        content.KeybindDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            category_off: 0u32
+            category_len: 0u32
+            default_key: 0u16
+            mod_mask: 0u16
+            context: content.KEYCTX_INGAME
+        },
+    )
+    pack.add_keybind(
+        MOD_ID,
+        "open_settings",
+        KEYBIND_CATEGORY_ID,
+        content.KeybindDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            category_off: 0u32
+            category_len: 0u32
+            default_key: 0u16
+            mod_mask: 0u16
+            context: content.KEYCTX_INGAME
+        },
+    )
+}

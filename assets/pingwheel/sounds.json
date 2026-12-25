@@ -1,0 +1,18 @@
+{
+	"ping": {
+		"subtitle": "subtitles.pingwheel.ping",
+		"sounds": [
+			"pingwheel:ping"
+		]
+	},
+	"lock": {
+		"subtitle": "subtitles.pingwheel.lock",
+		"sounds": [
+			{
+				"name": "minecraft:ui.button.click",
+				"type": "event",
+				"pitch": 1.3
+			}
+		]
+	}
+}

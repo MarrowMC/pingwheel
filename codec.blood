@@ -1,0 +1,402 @@
+namespace pingwheel
+
+// Strict, bounded, fail-closed binary wire codecs for Ping Wheel's three
+// network packets:
+// - `PingLocationC2s` (`ping-wheel-c2s:ping-location`)
+// - `UpdateChannelC2s` (`ping-wheel-c2s:update-channel`)
+// - `PingLocationS2c` (`ping-wheel-s2c:ping-location`)
+//
+// Wire layout uses explicit versioned little-endian framing with strict
+// exact-length checks (trailing bytes, non-finite/out-of-bounds coordinates,
+// invalid UTF-8, ISO control characters, non-0/1 boolean tags, and channels
+// exceeding 128 Unicode scalar values are all rejected).
+
+/// Wire protocol version byte shared by all Ping Wheel Marrow packets.
+pub const PACKET_VERSION: u8 = 1u8
+
+/// Maximum accepted inbound packet size in bytes (1 + 2 + 512 + 24 + 1 + 16 + 4 + 4 + 16 = 580).
+pub const MAX_PACKET_BYTES: u64 = 640u64
+
+/// 128-bit UUID stored as `(most_sig, least_sig)` matching `WorldRead.player_uuid` and `entity_uuid`.
+@derive(Copy, Eq)
+pub struct Uuid {
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the nil UUID (`00000000-0000-0000-0000-000000000000`).
+@budget(max_heap_allocs: 0)
+pub fn Uuid.nil() -> Uuid {
+    Uuid { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when both halves of `u` are zero.
+@budget(max_heap_allocs: 0)
+pub fn Uuid.is_nil(u: Uuid) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Client-to-server ping location packet (never carries an author UUID; server binds sender).
+pub struct PingLocationC2s {
+    /// Target channel name (`""` for default channel, at most 128 characters).
+    pub channel: str
+    /// World-space ping position.
+    pub pos: marrow.Vec3d
+    /// Optional targeted entity UUID for tracking.
+    pub entity: Option<Uuid>
+    /// Client-side correction-period sequence counter.
+    pub sequence: i32
+    /// Sender's active dimension identifier.
+    pub dimension: i32
+}
+
+/// Server-to-client ping location packet with server-authenticated `author` UUID.
+pub struct PingLocationS2c {
+    /// Target channel name (`""` for default channel, at most 128 characters).
+    pub channel: str
+    /// World-space ping position.
+    pub pos: marrow.Vec3d
+    /// Optional tracked entity UUID (stripped by server when tracking is disabled).
+    pub entity: Option<Uuid>
+    /// Author's correction-period sequence counter.
+    pub sequence: i32
+    /// Dimension identifier where the ping lives.
+    pub dimension: i32
+    /// Server-authenticated author player UUID.
+    pub author: Uuid
+}
+
+/// Client-to-server channel subscription update packet.
+pub struct UpdateChannelC2s {
+    /// New channel name (`""` for default channel, at most 128 characters).
+    pub channel: str
+}
+
+/// Counts Unicode scalar values in a valid UTF-8 string without allocating.
+@budget(max_heap_allocs: 0)
+pub fn utf8_char_count(s: str) -> u64 {
+    let raw: [u8] = s
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if (raw[i] & 0xC0u8) != 0x80u8 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns `true` when `raw` contains any ASCII control byte (`< 0x20` or `0x7F`).
+@budget(max_heap_allocs: 0)
+pub fn has_control_byte(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `s` is a valid channel name (<= 128 chars, <= 512 bytes, no control bytes).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_channel(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() > MAX_CHANNEL_BYTES {
+        return false
+    }
+    if has_control_byte(raw) {
+        return false
+    }
+    utf8_char_count(s) <= MAX_CHANNEL_LENGTH
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values and strips ASCII control bytes.
+pub fn sanitize_channel(s: str, max_chars: u64) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() && chars < max_chars {
+        let b0: u8 = raw[i]
+        let step: u64 = if b0 < 0x80u8 {
+            1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            break
+        }
+        if i + step > raw.len() {
+            break
+        }
+        if step == 1u64 && (b0 < 0x20u8 || b0 == 0x7Fu8) {
+            i += 1u64
+            continue
+        }
+        if out.len() + step > MAX_CHANNEL_BYTES {
+            break
+        }
+        let k: u64 = 0u64
+        while k < step {
+            out.push_byte(raw[i + k])
+            k += 1u64
+        }
+        chars += 1u64
+        i += step
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns `true` when `pos` has finite coordinates within Minecraft's hard world bounds.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_ping_pos(pos: marrow.Vec3d) -> bool {
+    if !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z) {
+        return false
+    }
+    let horiz: f64 = MAX_WORLD_HORIZ.to_f64()
+    if pos.x < -horiz || pos.x >= horiz || pos.z < -horiz || pos.z >= horiz {
+        return false
+    }
+    pos.y >= -MAX_WORLD_VERT_ABS && pos.y <= MAX_WORLD_VERT_ABS
+}
+
+priv fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn push_channel(mut out: std.bytes.Bytes, channel: str) {
+    let raw: [u8] = channel
+    out.push_u16_le(raw.len().to_u16())
+    out.push_bytes(raw)
+}
+
+priv fn read_channel(src: [u8], off: u64) -> Option<(str, u64)> {
+    if src.len() < off + 2u64 {
+        return .None
+    }
+    let len: u64 = wire.get_u16_le(src, off).to_u64()
+    if len > MAX_CHANNEL_BYTES {
+        return .None
+    }
+    let start: u64 = off + 2u64
+    if src.len() - start < len {
+        return .None
+    }
+    let slice: [u8] = src[start..(start + len)]
+    if has_control_byte(slice) {
+        return .None
+    }
+    let s: str = std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => { return .None } }
+    if utf8_char_count(s) > MAX_CHANNEL_LENGTH {
+        return .None
+    }
+    .Some((move s, start + len))
+}
+
+/// Encodes `UpdateChannelC2s` into a fresh byte buffer, or `.None` if `channel` is invalid.
+pub fn encode_update_channel_c2s(pkt: UpdateChannelC2s) -> Option<Vec<u8>> {
+    if !is_valid_channel(pkt.channel) {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64 + pkt.channel.len())
+    out.push_byte(PACKET_VERSION)
+    push_channel(mut out, pkt.channel)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Strictly decodes `UpdateChannelC2s`; rejects truncation, trailing bytes, or invalid channels.
+pub fn decode_update_channel_c2s(src: [u8]) -> Option<UpdateChannelC2s> {
+    if src.len() < 3u64 || src.len() > MAX_PACKET_BYTES || src[0u64] != PACKET_VERSION {
+        return .None
+    }
+    let .Some((ch, next)) = read_channel(src, 1u64) else {
+        return .None
+    }
+    if next != src.len() {
+        return .None
+    }
+    .Some(UpdateChannelC2s { channel: move ch })
+}
+
+/// Encodes `PingLocationC2s` into a fresh byte buffer, or `.None` if `channel` or `pos` is invalid.
+pub fn encode_ping_c2s(pkt: PingLocationC2s) -> Option<Vec<u8>> {
+    if !is_valid_channel(pkt.channel) || !is_valid_ping_pos(pkt.pos) {
+        return .None
+    }
+    let has_ent: bool = pkt.entity.is_some()
+    let cap: u64 = 3u64 + pkt.channel.len() + 24u64 + 1u64 + (if has_ent { 16u64 } else { 0u64 }) + 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte(PACKET_VERSION)
+    push_channel(mut out, pkt.channel)
+    out.push_u64_le(pkt.pos.x.to_bits())
+    out.push_u64_le(pkt.pos.y.to_bits())
+    out.push_u64_le(pkt.pos.z.to_bits())
+    match pkt.entity {
+        .Some(u) => {
+            out.push_byte(1u8)
+            out.push_u64_le(u.hi)
+            out.push_u64_le(u.lo)
+        },
+        .None => {
+            out.push_byte(0u8)
+        },
+    }
+    push_i32_le(mut out, pkt.sequence)
+    push_i32_le(mut out, pkt.dimension)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Strictly decodes `PingLocationC2s`; rejects corrupt, non-finite, out-of-bounds, or oversized input.
+pub fn decode_ping_c2s(src: [u8]) -> Option<PingLocationC2s> {
+    if src.len() < 36u64 || src.len() > MAX_PACKET_BYTES || src[0u64] != PACKET_VERSION {
+        return .None
+    }
+    let .Some((ch, off0)) = read_channel(src, 1u64) else {
+        return .None
+    }
+    if src.len() - off0 < 25u64 {
+        return .None
+    }
+    let px: f64 = std.f64.from_bits(wire.get_u64_le(src, off0))
+    let py: f64 = std.f64.from_bits(wire.get_u64_le(src, off0 + 8u64))
+    let pz: f64 = std.f64.from_bits(wire.get_u64_le(src, off0 + 16u64))
+    let pos: marrow.Vec3d = marrow.Vec3d { x: px, y: py, z: pz }
+    if !is_valid_ping_pos(pos) {
+        return .None
+    }
+    let tag: u8 = src[off0 + 24u64]
+    let off1: u64 = off0 + 25u64
+    let ent: Option<Uuid> = .None
+    if tag == 1u8 {
+        if src.len() - off1 < 16u64 {
+            return .None
+        }
+        let u: Uuid = Uuid {
+            hi: wire.get_u64_le(src, off1)
+            lo: wire.get_u64_le(src, off1 + 8u64)
+        }
+        if u.is_nil() {
+            return .None
+        }
+        ent = .Some(u)
+        off1 += 16u64
+    } else if tag != 0u8 {
+        return .None
+    }
+    if src.len() - off1 != 8u64 {
+        return .None
+    }
+    let seq: i32 = wire.get_i32_le(src, off1)
+    let dim: i32 = wire.get_i32_le(src, off1 + 4u64)
+    .Some(PingLocationC2s {
+        channel: move ch
+        pos
+        entity: ent
+        sequence: seq
+        dimension: dim
+    })
+}
+
+/// Encodes `PingLocationS2c` into a fresh byte buffer, or `.None` if any field is invalid.
+pub fn encode_ping_s2c(pkt: PingLocationS2c) -> Option<Vec<u8>> {
+    if !is_valid_channel(pkt.channel) || !is_valid_ping_pos(pkt.pos) || pkt.author.is_nil() {
+        return .None
+    }
+    let has_ent: bool = pkt.entity.is_some()
+    let cap: u64 = 3u64 + pkt.channel.len() + 24u64 + 1u64 + (if has_ent { 16u64 } else { 0u64 }) + 24u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte(PACKET_VERSION)
+    push_channel(mut out, pkt.channel)
+    out.push_u64_le(pkt.pos.x.to_bits())
+    out.push_u64_le(pkt.pos.y.to_bits())
+    out.push_u64_le(pkt.pos.z.to_bits())
+    match pkt.entity {
+        .Some(u) => {
+            if u.is_nil() {
+                out.push_byte(0u8)
+            } else {
+                out.push_byte(1u8)
+                out.push_u64_le(u.hi)
+                out.push_u64_le(u.lo)
+            }
+        },
+        .None => {
+            out.push_byte(0u8)
+        },
+    }
+    push_i32_le(mut out, pkt.sequence)
+    push_i32_le(mut out, pkt.dimension)
+    out.push_u64_le(pkt.author.hi)
+    out.push_u64_le(pkt.author.lo)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Strictly decodes `PingLocationS2c`; rejects corrupt, non-finite, nil-author, or oversized input.
+pub fn decode_ping_s2c(src: [u8]) -> Option<PingLocationS2c> {
+    if src.len() < 52u64 || src.len() > MAX_PACKET_BYTES || src[0u64] != PACKET_VERSION {
+        return .None
+    }
+    let .Some((ch, off0)) = read_channel(src, 1u64) else {
+        return .None
+    }
+    if src.len() - off0 < 25u64 {
+        return .None
+    }
+    let px: f64 = std.f64.from_bits(wire.get_u64_le(src, off0))
+    let py: f64 = std.f64.from_bits(wire.get_u64_le(src, off0 + 8u64))
+    let pz: f64 = std.f64.from_bits(wire.get_u64_le(src, off0 + 16u64))
+    let pos: marrow.Vec3d = marrow.Vec3d { x: px, y: py, z: pz }
+    if !is_valid_ping_pos(pos) {
+        return .None
+    }
+    let tag: u8 = src[off0 + 24u64]
+    let off1: u64 = off0 + 25u64
+    let ent: Option<Uuid> = .None
+    if tag == 1u8 {
+        if src.len() - off1 < 16u64 {
+            return .None
+        }
+        let u: Uuid = Uuid {
+            hi: wire.get_u64_le(src, off1)
+            lo: wire.get_u64_le(src, off1 + 8u64)
+        }
+        if u.is_nil() {
+            return .None
+        }
+        ent = .Some(u)
+        off1 += 16u64
+    } else if tag != 0u8 {
+        return .None
+    }
+    if src.len() - off1 != 24u64 {
+        return .None
+    }
+    let seq: i32 = wire.get_i32_le(src, off1)
+    let dim: i32 = wire.get_i32_le(src, off1 + 4u64)
+    let author: Uuid = Uuid {
+        hi: wire.get_u64_le(src, off1 + 8u64)
+        lo: wire.get_u64_le(src, off1 + 16u64)
+    }
+    if author.is_nil() {
+        return .None
+    }
+    .Some(PingLocationS2c {
+        channel: move ch
+        pos
+        entity: ent
+        sequence: seq
+        dimension: dim
+        author
+    })
+}

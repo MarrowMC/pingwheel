@@ -1,0 +1,1294 @@
+namespace pingwheel
+
+// Client-side ping repository, controller, raycaster, session tracking,
+// keybind handling, and `/pingwheel` command execution matching upstream
+// `CommonClient`, `GameContext`, `PingController`, `PingManager`, `PingView`,
+// `Raycast`, `InputUtils`, and `ResourceReloadListener`.
+
+/// Maximum S2C packets drained per hook call.
+pub const MAX_S2C_DRAIN_PER_CALL: u32 = 128u32
+
+/// Entity-raycast AABB inflation in blocks matching upstream `Raycast.traceEntity`.
+pub const ENTITY_RAY_INFLATE: f64 = 0.25f64
+
+/// Segment length in blocks when stepping `WorldRead.entity_query_box` along a long ray.
+pub const ENTITY_RAY_STEP: f64 = 64.0f64
+
+/// Search half-extent in blocks when resolving a tracked entity by UUID around its last position.
+pub const ENTITY_TRACK_RADIUS: f64 = 128.0f64
+
+/// Client-side view of one active ping matching upstream `PingView`.
+pub struct PingView {
+    /// Current (interpolated when tracking an entity) world-space position.
+    pub pos: marrow.Vec3d
+    /// Optional tracked entity UUID.
+    pub entity_id: Option<Uuid>
+    /// Cached live `EntityId` handle matching `entity_id` (`ai.ENTITY_NULL` if unresolved).
+    pub cached_entity: ai.EntityId
+    /// Previous-tick entity top position for sub-tick interpolation.
+    pub prev_ent_pos: marrow.Vec3d
+    /// Latest-tick entity top position for sub-tick interpolation.
+    pub curr_ent_pos: marrow.Vec3d
+    /// Whether `curr_ent_pos` has been sampled at least once.
+    pub has_ent_sample: bool
+    /// Author player UUID.
+    pub author_id: Uuid
+    /// Author's correction-period sequence number.
+    pub sequence: i32
+    /// Dimension identifier.
+    pub dimension: i32
+    /// Game tick when first updated (`-1` before first update).
+    pub spawn_time: i64
+    /// Elapsed ticks since `spawn_time`.
+    pub age: i64
+    /// Whether the local player locked this ping to keep it permanently.
+    pub locked: bool
+    /// Cached author display name (plain or team-formatted when `GAP-PW-01` lands).
+    pub author_name: str
+    /// Whether `author_name` is known (matches upstream `playerInfo != null`).
+    pub has_author_info: bool
+    /// Cached opaque `0xRRGGBBAA` team color (white when teamless or pending `GAP-PW-01`).
+    pub team_rgba: u32
+    /// Cached `ItemView.key` for a tracked `ItemEntity` (`0` when none).
+    pub item_icon_key: u64
+    /// Whether the cached `ItemEntity` stack has enchantment glint.
+    pub item_glint: bool
+    /// Latest projected logical GUI coordinate.
+    pub screen_pos: Option<ScreenPos>
+    /// Latest Euclidean distance from camera to `pos` in blocks.
+    pub distance: f64
+    /// Latest computed marker scale factor.
+    pub scale: f32
+    /// Monotonic local creation ID used to identify the targeted ping across sorts.
+    pub uid: u64
+}
+
+/// Result of a directional block-and-entity ping raycast.
+@derive(Copy)
+pub struct PingHit {
+    /// World-space hit position.
+    pub pos: marrow.Vec3d
+    /// Targeted entity UUID when an entity was closer than any block.
+    pub entity: Option<Uuid>
+}
+
+/// Cached keybind metadata refreshed only when `Input.keybinds_revision()` changes.
+pub struct KeybindCache {
+    /// Last observed `Input.keybinds_revision()`.
+    pub revision: u64
+    /// Whether the cache has been populated at least once.
+    pub valid: bool
+    /// `true` when `key.pingwheel.ping_location` shares the same bound key as `key.pickItem`.
+    pub ping_same_as_pick_item: bool
+    /// Localized display name of `key.playerlist` (e.g. `"List Players"`).
+    pub player_list_name: str
+    /// Localized label of the key bound to `key.playerlist` (e.g. `"Tab"`).
+    pub player_list_key_label: str
+}
+
+/// Per-frame projection snapshot passed to `client_update_pings` and `render_overlay`.
+@derive(Copy)
+pub struct FrameView {
+    /// Camera world-space position.
+    pub cam_pos: marrow.Vec3d
+    /// Camera yaw in degrees.
+    pub cam_yaw: f32
+    /// Camera pitch in degrees.
+    pub cam_pitch: f32
+    /// Column-major view rotation matrix.
+    pub view_mat: Mat4f
+    /// Column-major perspective projection matrix.
+    pub proj_mat: Mat4f
+    /// Logical GUI width in pixels.
+    pub gui_w: f32
+    /// Logical GUI height in pixels.
+    pub gui_h: f32
+    /// Frame partial tick (`0.0..=1.0`).
+    pub partial_tick: f32
+    /// Active world game time in ticks.
+    pub game_time: i64
+    /// Active dimension ID.
+    pub dim: i32
+}
+
+/// Client-side state (strictly isolated from `ServerState`).
+pub struct ClientState {
+    /// Active client configuration.
+    pub cfg: ClientConfig
+    /// Content hash of the last loaded or saved `cfg`.
+    pub saved_cfg_hash: u64
+    /// Active ping list (sorted farthest-to-nearest each frame).
+    pub pings: Vec<PingView>
+    /// Next monotonic `PingView.uid`.
+    pub next_uid: u64
+    /// `uid` of the ping currently targeted by the crosshair (`0` when none).
+    pub target_uid: u64
+    /// Whether a ping action is queued from the hotkey for the next render/update step.
+    pub ping_queued: bool
+    /// Current correction-period sequence counter.
+    pub ping_sequence: i32
+    /// Game tick of the last successfully sent ping (`-1_000_000` initially).
+    pub last_ping_tick: i64
+    /// Whether a client world session is currently active.
+    pub in_world: bool
+    /// Last observed `WorldIdentity.world_epoch`.
+    pub last_world_epoch: u64
+    /// Whether `UpdateChannelC2s` still needs to be sent for the current session.
+    pub needs_channel_sync: bool
+    /// Cached remote server IP (`""` in singleplayer or while disconnected).
+    pub server_ip: str
+    /// Active dimension ID.
+    pub dimension: i32
+    /// Cached local player UUID (`nil` when unknown).
+    pub local_uuid: Uuid
+    /// Cached local player team context (pending `GAP-PW-01`).
+    pub self_team_ctx: TeamContext
+    /// Whether a resource pack overrides `pingwheel:textures/ping.png` (`stack.size() > 1`).
+    pub has_custom_ping_tex: bool
+    /// Width of the overridden `ping.png` in pixels (`65535` to clamp to full texture).
+    pub custom_ping_w: f32
+    /// Height of the overridden `ping.png` in pixels.
+    pub custom_ping_h: f32
+    /// Last observed `WorldRead.appearance_epoch()` for resource-pack probes.
+    pub last_appearance_epoch: u64
+    /// Last observed `Data.data_revision()` for resource-pack probes.
+    pub last_data_revision: u64
+    /// Whether the initial resource-pack probe has run.
+    pub probed_custom_tex: bool
+    /// Cached keybind metadata.
+    pub kb: KeybindCache
+    /// Session-only `SettingsScreen` state (never persisted).
+    pub settings: SettingsScreenState
+    /// Cached localized `unit.pingwheel.meters` template (refreshed on tick).
+    pub unit_meters_tmpl: str
+    /// Tick counter for lightweight periodic refreshes (author tab names, localization).
+    pub tick_counter: u64
+}
+
+/// Returns a fresh `KeybindCache` with sensible English defaults before the first catalog read.
+pub fn KeybindCache.new() -> KeybindCache {
+    KeybindCache {
+        revision: 0u64
+        valid: false
+        ping_same_as_pick_item: false
+        player_list_name: "List Players"
+        player_list_key_label: "Tab"
+    }
+}
+
+/// Returns a fresh `ClientState` with default `ClientConfig`.
+pub fn ClientState.new() -> ClientState {
+    let cfg: ClientConfig = ClientConfig.defaults()
+    let h: u64 = cfg.content_hash()
+    ClientState {
+        cfg: move cfg
+        saved_cfg_hash: h
+        pings: Vec.new<PingView>()
+        next_uid: 1u64
+        target_uid: 0u64
+        ping_queued: false
+        ping_sequence: 0i32
+        last_ping_tick: -1_000_000i64
+        in_world: false
+        last_world_epoch: 0u64
+        needs_channel_sync: false
+        server_ip: ""
+        dimension: 0i32
+        local_uuid: Uuid.nil()
+        self_team_ctx: .None
+        has_custom_ping_tex: false
+        custom_ping_w: 1.0f32
+        custom_ping_h: 1.0f32
+        last_appearance_epoch: 0u64
+        last_data_revision: 0u64
+        probed_custom_tex: false
+        kb: KeybindCache.new()
+        settings: SettingsScreenState.new()
+        unit_meters_tmpl: "%sm"
+        tick_counter: 0u64
+    }
+}
+
+/// Constructs a new `PingView` from a validated `PingLocationS2c` packet.
+pub fn PingView.from_packet(pkt: PingLocationS2c, uid: u64) -> PingView {
+    PingView {
+        pos: pkt.pos
+        entity_id: pkt.entity
+        cached_entity: ai.ENTITY_NULL
+        prev_ent_pos: pkt.pos
+        curr_ent_pos: pkt.pos
+        has_ent_sample: false
+        author_id: pkt.author
+        sequence: pkt.sequence
+        dimension: pkt.dimension
+        spawn_time: -1i64
+        age: 0i64
+        locked: false
+        author_name: ""
+        has_author_info: false
+        team_rgba: COLOR_WHITE_RGBA
+        item_icon_key: 0u64
+        item_glint: false
+        screen_pos: .None
+        distance: 0.0f64
+        scale: 0.5f32
+        uid
+    }
+}
+
+/// Returns `true` when `p` is locked or `cfg.ping_duration >= MAX_PING_DURATION`.
+@budget(max_heap_allocs: 0)
+pub fn PingView.is_permanent(p: PingView, cfg: ClientConfig) -> bool {
+    p.locked || cfg.ping_duration >= MAX_PING_DURATION
+}
+
+/// Returns `true` when `p` has exceeded `cfg.ping_duration * TPS` and is not permanent.
+@budget(max_heap_allocs: 0)
+pub fn PingView.is_expired(p: PingView, cfg: ClientConfig) -> bool {
+    !p.is_permanent(cfg) && p.age > (cfg.ping_duration * TPS).to_i64()
+}
+
+/// Returns `true` when `p` belongs to `local_uuid`, is unlocked, and is inside the correction period.
+/// Matches upstream `v1.13.1` fix: never applies to other players' pings.
+@budget(max_heap_allocs: 0)
+pub fn PingView.is_correctable(p: PingView, cfg: ClientConfig, local_uuid: Uuid) -> bool {
+    if p.locked || local_uuid.is_nil() || p.author_id != local_uuid {
+        return false
+    }
+    cfg.is_correction_infinite() || p.age <= cfg.correction_period_ticks()
+}
+
+/// Returns `0.5` when `correction_period_visible` and `is_correctable`, else `1.0`.
+@budget(max_heap_allocs: 0)
+pub fn PingView.opacity(p: PingView, cfg: ClientConfig, local_uuid: Uuid) -> f32 {
+    if cfg.correction_period_visible && p.is_correctable(cfg, local_uuid) {
+        0.5f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Returns `p`'s distance in logical GUI pixels from the viewport center.
+@budget(max_heap_allocs: 0)
+pub fn PingView.distance_to_center(p: PingView, gui_w: f32, gui_h: f32) -> f32 {
+    match p.screen_pos {
+        .Some(sp) => sp.distance_to(Vec2f { x: gui_w * 0.5f32, y: gui_h * 0.5f32 }),
+        .None => 1.0e30f32,
+    }
+}
+
+/// Returns `true` when `p` is in `cur_dim`, projected in front of the camera, and within `interaction_radius`.
+@budget(max_heap_allocs: 0)
+pub fn PingView.is_targeted(p: PingView, cfg: ClientConfig, cur_dim: i32, gui_w: f32, gui_h: f32) -> bool {
+    if p.dimension != cur_dim || p.screen_pos.is_none() {
+        return false
+    }
+    p.distance_to_center(gui_w, gui_h) < cfg.interaction_radius.to_f32()
+}
+
+/// Clears all active pings, clears target, and revokes any queued ping action.
+pub fn client_clear_pings(mut cli: ClientState) {
+    cli.target_uid = 0u64
+    cli.ping_queued = false
+    cli.pings.clear()
+}
+
+/// Resets transient session state (pings, screen, world epoch) on disconnect or shutdown.
+pub fn client_reset_session(mut cli: ClientState) {
+    client_clear_pings(mut cli)
+    cli.settings.reset()
+    cli.in_world = false
+    cli.last_world_epoch = 0u64
+    cli.needs_channel_sync = false
+    cli.server_ip = ""
+    cli.local_uuid = Uuid.nil()
+    cli.self_team_ctx = .None
+    cli.last_ping_tick = -1_000_000i64
+}
+
+/// Inserts `new_ping`, replacing an existing unlocked ping with the same `(author_id, sequence)`.
+/// Caps total stored pings at `MAX_ACTIVE_PINGS` (evicting the oldest unlocked ping, else index 0).
+pub fn client_add_or_replace_ping(mut cli: ClientState, move new_ping: PingView) {
+    let i: u64 = 0u64
+    while i < cli.pings.len() {
+        if cli.pings[i].author_id == new_ping.author_id
+            && cli.pings[i].sequence == new_ping.sequence
+            && !cli.pings[i].locked
+        {
+            cli.pings[i] = move new_ping
+            return
+        }
+        i += 1u64
+    }
+    if cli.pings.len() >= MAX_ACTIVE_PINGS {
+        let evict: u64 = 0u64
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < cli.pings.len() {
+            if !cli.pings[j].locked {
+                if !found || cli.pings[j].uid < cli.pings[evict].uid {
+                    evict = j
+                    found = true
+                }
+            }
+            j += 1u64
+        }
+        cli.pings[evict] = move new_ping
+        return
+    }
+    cli.pings.push(move new_ping)
+}
+
+/// Advances `ping_sequence` when outside the correction period (called only on a valid sent ping,
+/// preserving the upstream `v1.13.1` fix where missed raycasts never reset `last_ping_tick`).
+@budget(max_heap_allocs: 0)
+pub fn client_update_ping_sequence(mut cli: ClientState, game_time: i64) {
+    if !cli.cfg.is_correction_infinite() {
+        let delta: i64 = game_time - cli.last_ping_tick
+        if delta < 0i64 || delta > cli.cfg.correction_period_ticks() {
+            cli.ping_sequence = if cli.ping_sequence == 2_147_483_647i32 { 0i32 } else { cli.ping_sequence + 1i32 }
+        }
+    }
+    cli.last_ping_tick = game_time
+}
+
+/// Sends `UpdateChannelC2s` for the active server/singleplayer channel.
+pub fn client_send_channel_update(cli: ClientState) -> bool needs { marrow.Net } {
+    let ch: str = cli.cfg.get_channel(cli.server_ip)
+    let .Some(bytes) = encode_update_channel_c2s(UpdateChannelC2s { channel: move ch }) else {
+        return false
+    }
+    marrow.Net.send_server(chan_update_channel_c2s(), bytes.view_of())
+}
+
+/// Saves `cli.cfg` if its content hash changed, and sends `UpdateChannelC2s` (matching `ConfigHandler.save()`).
+pub fn client_save_config_if_dirty(mut cli: ClientState) -> bool needs { marrow.Save, marrow.Net } {
+    cli.cfg.validate()
+    let h: u64 = cli.cfg.content_hash()
+    if h == cli.saved_cfg_hash {
+        return false
+    }
+    save_client_config(cli.cfg)
+    cli.saved_cfg_hash = h
+    if cli.in_world {
+        if !client_send_channel_update(cli) {
+            cli.needs_channel_sync = true
+        }
+    }
+    true
+}
+
+/// Sends a `PingLocationC2s` packet to the server, updating `ping_sequence`.
+pub fn client_send_ping(
+    mut cli: ClientState,
+    pos: marrow.Vec3d,
+    entity: Option<Uuid>,
+    game_time: i64,
+) -> bool needs { marrow.Net } {
+    if !is_valid_ping_pos(pos) {
+        return false
+    }
+    client_update_ping_sequence(mut cli, game_time)
+    let pkt: PingLocationC2s = PingLocationC2s {
+        channel: cli.cfg.get_channel(cli.server_ip)
+        pos
+        entity
+        sequence: cli.ping_sequence
+        dimension: cli.dimension
+    }
+    let .Some(bytes) = encode_ping_c2s(pkt) else {
+        return false
+    }
+    marrow.Net.send_server(chan_ping_c2s(), bytes.view_of())
+}
+
+/// Reads the current remote server IP via `Ui.server_address` (`""` in singleplayer/disconnected).
+pub fn read_server_address() -> str needs { marrow.Ui } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u32 = marrow.Ui.server_address(mut buf)
+    if n == 0u32 {
+        return ""
+    }
+    let len: u64 = if n.to_u64() > 512u64 { 512u64 } else { n.to_u64() }
+    std.text.from_utf8_slice(buf[0u64..len]) ?? ""
+}
+
+/// Resolves an author's display name from `Ui.player_tab_entry` (and local player fallback).
+pub fn resolve_author_name(author: Uuid, local_uuid: Uuid) -> Option<str> needs { marrow.Ui, marrow.WorldRead } {
+    if author.is_nil() {
+        return .None
+    }
+    let buf: [u8; 512] = [0u8; 512]
+    let i: u32 = 0u32
+    while i < marrow.PLAYER_TAB_MAX_ENTRIES {
+        let .Some((tlen, _ping, hi, lo)) = marrow.Ui.player_tab_entry(i, mut buf) else {
+            break
+        }
+        if hi == author.hi && lo == author.lo {
+            let used: u64 = if tlen.to_u64() > 512u64 { 512u64 } else { tlen.to_u64() }
+            let s: str = std.text.from_utf8_slice(buf[0u64..used]) ?? ""
+            if !s.is_empty() {
+                return .Some(move s)
+            }
+        }
+        i += 1u32
+    }
+    if author == local_uuid {
+        let nm: str = marrow.WorldRead.player_name(marrow.LOCAL_PLAYER_ID)
+        if !nm.is_empty() {
+            return .Some(move nm)
+        }
+    }
+    .None
+}
+
+priv fn find_entity_by_uuid(
+    dim: i32,
+    target: Uuid,
+    hint: marrow.Vec3d,
+    cached: ai.EntityId,
+) -> Option<(ai.EntityId, marrow.EntityInfo)> needs { marrow.WorldRead } {
+    if !ai.EntityId.is_null(cached) {
+        if marrow.WorldRead.entity_uuid(cached) is .Some((hi, lo)) {
+            if hi == target.hi && lo == target.lo {
+                if marrow.WorldRead.entity_get(cached) is .Some(info) {
+                    if info.dim == dim {
+                        return .Some((cached, info))
+                    }
+                }
+            }
+        }
+    }
+    let r: f64 = ENTITY_TRACK_RADIUS
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: hint.x - r, y: hint.y - r, z: hint.z - r }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: hint.x + r, y: hint.y + r, z: hint.z + r }
+    let ids: [ai.EntityId; 256] = [ai.ENTITY_NULL; 256]
+    let cnt_u32: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut ids)
+    let cnt: u64 = if cnt_u32.to_u64() > 256u64 { 256u64 } else { cnt_u32.to_u64() }
+    let i: u64 = 0u64
+    while i < cnt {
+        let eid: ai.EntityId = ids[i]
+        i += 1u64
+        if marrow.WorldRead.entity_uuid(eid) is .Some((hi, lo)) {
+            if hi == target.hi && lo == target.lo {
+                if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                    if info.dim == dim {
+                        return .Some((eid, info))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Samples tracked entity positions and `ItemEntity` icons once per client tick for smooth interpolation.
+pub fn client_tick_tracked_pings(mut cli: ClientState) needs { marrow.WorldRead, marrow.Ui } {
+    if cli.pings.is_empty() {
+        return
+    }
+    let item_type_h: u64 = entity_item_type_hash()
+    let refresh_names: bool = (cli.tick_counter % 10u64) == 0u64
+    let i: u64 = 0u64
+    while i < cli.pings.len() {
+        if !cli.pings[i].has_author_info || refresh_names {
+            let team: TeamSnapshot = query_player_team_client(cli.pings[i].author_id)
+            cli.pings[i].team_rgba = team_color_rgba(team)
+            if !team.formatted_name.is_empty() {
+                cli.pings[i].author_name = team.formatted_name.clone()
+                cli.pings[i].has_author_info = true
+            } else if resolve_author_name(cli.pings[i].author_id, cli.local_uuid) is .Some(nm) {
+                cli.pings[i].author_name = move nm
+                cli.pings[i].has_author_info = true
+            }
+        }
+        if cli.pings[i].dimension == cli.dimension {
+            if cli.pings[i].entity_id is .Some(eu) {
+                if find_entity_by_uuid(cli.dimension, eu, cli.pings[i].pos, cli.pings[i].cached_entity) is .Some((eid, info)) {
+                    cli.pings[i].cached_entity = eid
+                    if info.type_hash == item_type_h && cli.cfg.item_icon_visible {
+                        let sh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, marrow.ENTITY_HAND_MAIN)
+                        if !marrow.stack_handle_is_empty(sh) {
+                            cli.pings[i].item_icon_key = marrow.stack_handle_icon_key(sh)
+                            cli.pings[i].item_glint = false
+                        }
+                    }
+                    let h: f64 = if info.bb_max.y > info.bb_min.y { info.bb_max.y - info.bb_min.y } else { 0.0f64 }
+                    let top: marrow.Vec3d = marrow.Vec3d { x: info.pos.x, y: info.pos.y + h, z: info.pos.z }
+                    if cli.pings[i].has_ent_sample {
+                        cli.pings[i].prev_ent_pos = cli.pings[i].curr_ent_pos
+                    } else {
+                        cli.pings[i].prev_ent_pos = top
+                        cli.pings[i].has_ent_sample = true
+                    }
+                    cli.pings[i].curr_ent_pos = top
+                    cli.pings[i].pos = top
+                } else {
+                    cli.pings[i].cached_entity = ai.ENTITY_NULL
+                    cli.pings[i].has_ent_sample = false
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Traces a directional ray against blocks and entities matching upstream `Raycast.traceDirectional`.
+///
+/// Note (`GAP-PW-06`): when `hit_translucent` is `false` (standing), uses `RAYCAST_COLLISION` until
+/// `RAYCAST_VISUAL` (`ClipContext.Block.VISUAL`) lands in Marrow core; when `true` (crouching),
+/// uses `RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS`. `max_dist > 512` is currently clamped by
+/// `RT_MAX_RAYCAST_DIST` in Marrow runtime until `GAP-PW-06` raises it to `4096`.
+pub fn trace_directional(
+    dim: i32,
+    origin: marrow.Vec3d,
+    dir: marrow.Vec3d,
+    max_dist: f64,
+    hit_translucent: bool,
+    ignore_uuid: Uuid,
+) -> Option<PingHit> needs { marrow.WorldRead } {
+    if !(max_dist > 0.0f64) || !std.f64.is_finite(max_dist) {
+        return .None
+    }
+    let flags: u32 = if hit_translucent {
+        marrow.RAYCAST_OUTLINE | marrow.RAYCAST_HIT_FLUIDS
+    } else {
+        marrow.RAYCAST_COLLISION
+    }
+    let block_hit: Option<marrow.BlockHit> = marrow.WorldRead.raycast_shapes(dim, origin, dir, max_dist.to_f32(), flags)
+    let best_dist: f64 = match block_hit {
+        .Some(bh) => {
+            let d: f64 = vec3_dist(origin, bh.hit_pos)
+            if d < max_dist { d } else { max_dist }
+        },
+        .None => max_dist,
+    }
+    let best_ent: Option<Uuid> = .None
+    let best_ent_pos: marrow.Vec3d = origin
+    let best_ent_dist: f64 = best_dist
+
+    let ids: [ai.EntityId; 256] = [ai.ENTITY_NULL; 256]
+    let seg_start: f64 = 0.0f64
+    let pad: f64 = 1.0f64 + ENTITY_RAY_INFLATE
+    while seg_start < best_ent_dist {
+        let seg_end: f64 = if seg_start + ENTITY_RAY_STEP < best_ent_dist {
+            seg_start + ENTITY_RAY_STEP
+        } else {
+            best_ent_dist
+        }
+        let ax: f64 = origin.x + dir.x * seg_start
+        let ay: f64 = origin.y + dir.y * seg_start
+        let az: f64 = origin.z + dir.z * seg_start
+        let bx: f64 = origin.x + dir.x * seg_end
+        let by: f64 = origin.y + dir.y * seg_end
+        let bz: f64 = origin.z + dir.z * seg_end
+        let min_p: marrow.Vec3d = marrow.Vec3d {
+            x: (if ax < bx { ax } else { bx }) - pad
+            y: (if ay < by { ay } else { by }) - pad
+            z: (if az < bz { az } else { bz }) - pad
+        }
+        let max_p: marrow.Vec3d = marrow.Vec3d {
+            x: (if ax > bx { ax } else { bx }) + pad
+            y: (if ay > by { ay } else { by }) + pad
+            z: (if az > bz { az } else { bz }) + pad
+        }
+        let cnt_u32: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut ids)
+        let cnt: u64 = if cnt_u32.to_u64() > 256u64 { 256u64 } else { cnt_u32.to_u64() }
+        let i: u64 = 0u64
+        while i < cnt {
+            let eid: ai.EntityId = ids[i]
+            i += 1u64
+            let .Some(info) = marrow.WorldRead.entity_get(eid) else { continue }
+            if (info.flags & marrow.ENTITY_FLAG_SPECTATOR) != 0u32 {
+                continue
+            }
+            let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(eid) else { continue }
+            let eu: Uuid = Uuid { hi, lo }
+            if eu.is_nil() || (!ignore_uuid.is_nil() && eu == ignore_uuid) {
+                continue
+            }
+            let inf_min: marrow.Vec3d = marrow.Vec3d {
+                x: info.bb_min.x - ENTITY_RAY_INFLATE
+                y: info.bb_min.y - ENTITY_RAY_INFLATE
+                z: info.bb_min.z - ENTITY_RAY_INFLATE
+            }
+            let inf_max: marrow.Vec3d = marrow.Vec3d {
+                x: info.bb_max.x + ENTITY_RAY_INFLATE
+                y: info.bb_max.y + ENTITY_RAY_INFLATE
+                z: info.bb_max.z + ENTITY_RAY_INFLATE
+            }
+            if ray_aabb_clip(origin, dir, best_ent_dist, inf_min, inf_max) is .Some(t) {
+                if t < best_ent_dist {
+                    best_ent_dist = t
+                    best_ent = .Some(eu)
+                    best_ent_pos = marrow.Vec3d {
+                        x: origin.x + dir.x * t
+                        y: origin.y + dir.y * t
+                        z: origin.z + dir.z * t
+                    }
+                }
+            }
+        }
+        seg_start = seg_end
+    }
+
+    if best_ent is .Some(eu) {
+        return .Some(PingHit { pos: best_ent_pos, entity: .Some(eu) })
+    }
+    match block_hit {
+        .Some(bh) => .Some(PingHit { pos: bh.hit_pos, entity: .None }),
+        .None => .None,
+    }
+}
+
+/// Plays the directional `pingwheel:ping` sound if `ping_dim == cur_dim` and `ping_volume > 0`.
+pub fn play_ping_sound(
+    cfg: ClientConfig,
+    listener_pos: marrow.Vec3d,
+    ping_pos: marrow.Vec3d,
+    ping_dim: i32,
+    cur_dim: i32,
+) needs { marrow.Ui } {
+    if ping_dim != cur_dim || cfg.ping_volume <= 0i32 {
+        return
+    }
+    let vol: f32 = cfg.ping_volume.to_f32() / 100.0f32
+    let sound_pos: marrow.Vec3d = map_directional_sound_pos(listener_pos, ping_pos)
+    let _ok: bool = marrow.Ui.play_client_sound(
+        sound_ping_hash(),
+        marrow.SOUND_SOURCE_MASTER,
+        vol,
+        1.0f32,
+        false,
+        sound_pos,
+    )
+}
+
+/// Plays the 2D UI `pingwheel:lock` sound at `0.25 * ping_volume / 100`.
+pub fn play_lock_sound(cfg: ClientConfig) needs { marrow.Ui } {
+    if cfg.ping_volume <= 0i32 {
+        return
+    }
+    let vol: f32 = 0.25f32 * (cfg.ping_volume.to_f32() / 100.0f32)
+    let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let _ok: bool = marrow.Ui.play_client_sound(
+        sound_lock_hash(),
+        marrow.SOUND_SOURCE_UI,
+        vol,
+        1.0f32,
+        true,
+        zero,
+    )
+}
+
+/// Accepts one decoded `PingLocationS2c` packet, applying channel and `pingDistance` filters.
+pub fn client_accept_ping_packet(
+    mut cli: ClientState,
+    pkt: PingLocationS2c,
+    player_pos: marrow.Vec3d,
+    listener_pos: marrow.Vec3d,
+) -> bool needs { marrow.Ui, marrow.WorldRead } {
+    if !cli.in_world {
+        return false
+    }
+    let active_ch: str = cli.cfg.get_channel(cli.server_ip)
+    if pkt.channel != active_ch {
+        return false
+    }
+    if cli.cfg.ping_distance < MAX_PING_DISTANCE {
+        let d: f64 = vec3_dist(player_pos, pkt.pos)
+        if d > cli.cfg.ping_distance.to_f64() {
+            return false
+        }
+    }
+    let uid: u64 = cli.next_uid
+    cli.next_uid += 1u64
+    let pv: PingView = PingView.from_packet(pkt, uid)
+    // Immediately sample author name and tracked entity/item icon so frame 1 is complete.
+    let team: TeamSnapshot = query_player_team_client(pv.author_id)
+    pv.team_rgba = team_color_rgba(team)
+    if !team.formatted_name.is_empty() {
+        pv.author_name = team.formatted_name.clone()
+        pv.has_author_info = true
+    } else if resolve_author_name(pv.author_id, cli.local_uuid) is .Some(nm) {
+        pv.author_name = move nm
+        pv.has_author_info = true
+    }
+    if pv.dimension == cli.dimension {
+        if pv.entity_id is .Some(eu) {
+            if find_entity_by_uuid(cli.dimension, eu, pv.pos, ai.ENTITY_NULL) is .Some((eid, info)) {
+                pv.cached_entity = eid
+                if info.type_hash == entity_item_type_hash() && cli.cfg.item_icon_visible {
+                    let sh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, marrow.ENTITY_HAND_MAIN)
+                    if !marrow.stack_handle_is_empty(sh) {
+                        pv.item_icon_key = marrow.stack_handle_icon_key(sh)
+                    }
+                }
+                let h: f64 = if info.bb_max.y > info.bb_min.y { info.bb_max.y - info.bb_min.y } else { 0.0f64 }
+                let top: marrow.Vec3d = marrow.Vec3d { x: info.pos.x, y: info.pos.y + h, z: info.pos.z }
+                pv.prev_ent_pos = top
+                pv.curr_ent_pos = top
+                pv.has_ent_sample = true
+                pv.pos = top
+            }
+        }
+    }
+    let sound_pos: marrow.Vec3d = pv.pos
+    let pdim: i32 = pv.dimension
+    client_add_or_replace_ping(mut cli, move pv)
+    play_ping_sound(cli.cfg, listener_pos, sound_pos, pdim, cli.dimension)
+    true
+}
+
+/// Drains queued `PingLocationS2c` packets from `marrow.Net`.
+pub fn client_drain_s2c(mut cli: ClientState) -> u32 needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead, marrow.Gpu } {
+    let buf: [u8; 640] = [0u8; 640]
+    let ch: u64 = chan_ping_s2c()
+    let n: u32 = 0u32
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let lpos: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+    while n < MAX_S2C_DRAIN_PER_CALL {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut buf) else {
+            break
+        }
+        n += 1u32
+        if plen.to_u64() > MAX_PACKET_BYTES {
+            marrow.Core.log(.Warn, "received oversized ping location from server")
+            continue
+        }
+        let .Some(pkt) = decode_ping_s2c(buf[0u64..plen.to_u64()]) else {
+            marrow.Core.log(.Warn, "received invalid ping location from server")
+            continue
+        }
+        let _acc: bool = client_accept_ping_packet(mut cli, pkt, ppos, lpos)
+    }
+    n
+}
+
+/// Updates ping ages, entity interpolation, projections, expiry, crosshair targeting,
+/// lock/remove interaction, and back-to-front sorting matching `PingManager.updatePings`.
+pub fn client_update_pings(mut cli: ClientState, fv: FrameView) needs { marrow.Ui } {
+    cli.target_uid = 0u64
+    if cli.pings.is_empty() {
+        return
+    }
+    let pt: f64 = math.clamp_f32(fv.partial_tick, 0.0f32, 1.0f32).to_f64()
+    let best_target_uid: u64 = 0u64
+    let best_target_dist: f32 = 1.0e30f32
+
+    let i: u64 = 0u64
+    while i < cli.pings.len() {
+        if cli.pings[i].spawn_time < 0i64 {
+            cli.pings[i].spawn_time = fv.game_time
+        }
+        let raw_age: i64 = fv.game_time - cli.pings[i].spawn_time
+        cli.pings[i].age = if raw_age < 0i64 { 0i64 } else { raw_age }
+
+        if cli.pings[i].has_ent_sample && cli.pings[i].dimension == fv.dim {
+            let a: marrow.Vec3d = cli.pings[i].prev_ent_pos
+            let b: marrow.Vec3d = cli.pings[i].curr_ent_pos
+            cli.pings[i].pos = marrow.Vec3d {
+                x: a.x + (b.x - a.x) * pt
+                y: a.y + (b.y - a.y) * pt
+                z: a.z + (b.z - a.z) * pt
+            }
+        }
+
+        let ppos: marrow.Vec3d = cli.pings[i].pos
+        cli.pings[i].screen_pos = world_to_screen(ppos, fv.cam_pos, fv.view_mat, fv.proj_mat, fv.gui_w, fv.gui_h)
+        let dist: f64 = vec3_dist(fv.cam_pos, ppos)
+        cli.pings[i].distance = dist
+        cli.pings[i].scale = calculate_ping_scale(dist, cli.cfg.ping_size)
+
+        if cli.pings[i].is_expired(cli.cfg) {
+            remove_ping_at(mut cli.pings, i)
+            continue
+        }
+        if !cli.pings[i].is_correctable(cli.cfg, cli.local_uuid)
+            && cli.pings[i].is_targeted(cli.cfg, fv.dim, fv.gui_w, fv.gui_h)
+        {
+            let dc: f32 = cli.pings[i].distance_to_center(fv.gui_w, fv.gui_h)
+            if dc < best_target_dist {
+                best_target_dist = dc
+                best_target_uid = cli.pings[i].uid
+            }
+        }
+        i += 1u64
+    }
+
+    cli.target_uid = best_target_uid
+
+    if cli.ping_queued && best_target_uid != 0u64 {
+        cli.ping_queued = false
+        let k: u64 = 0u64
+        while k < cli.pings.len() {
+            if cli.pings[k].uid == best_target_uid {
+                if cli.pings[k].is_permanent(cli.cfg) {
+                    remove_ping_at(mut cli.pings, k)
+                    cli.target_uid = 0u64
+                } else {
+                    cli.pings[k].locked = true
+                    play_lock_sound(cli.cfg)
+                }
+                break
+            }
+            k += 1u64
+        }
+    }
+
+    // Sort farthest-to-nearest (insertion sort; `pings.len() <= 256`, zero allocations).
+    let n: u64 = cli.pings.len()
+    let s: u64 = 1u64
+    while s < n {
+        let j: u64 = s
+        while j > 0u64 && cli.pings[j - 1u64].distance < cli.pings[j].distance {
+            swap_pings(mut cli.pings, j - 1u64, j)
+            j -= 1u64
+        }
+        s += 1u64
+    }
+}
+
+priv fn remove_ping_at(mut pings: Vec<PingView>, idx: u64) {
+    let last: u64 = pings.len() - 1u64
+    if idx < last {
+        swap_pings(mut pings, idx, last)
+    }
+    let _d = pings.pop() catch { NotFound { .. } => { return } }
+}
+
+priv fn swap_pings(mut pings: Vec<PingView>, a: u64, b: u64) {
+    if a == b {
+        return
+    }
+    let tmp: PingView = std.mem.replace<PingView>(mut pings[a], ping_view_placeholder())
+    let other: PingView = std.mem.replace<PingView>(mut pings[b], move tmp)
+    pings[a] = move other
+}
+
+priv fn ping_view_placeholder() -> PingView {
+    let z: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    PingView {
+        pos: z
+        entity_id: .None
+        cached_entity: ai.ENTITY_NULL
+        prev_ent_pos: z
+        curr_ent_pos: z
+        has_ent_sample: false
+        author_id: Uuid.nil()
+        sequence: 0i32
+        dimension: 0i32
+        spawn_time: -1i64
+        age: 0i64
+        locked: false
+        author_name: ""
+        has_author_info: false
+        team_rgba: COLOR_WHITE_RGBA
+        item_icon_key: 0u64
+        item_glint: false
+        screen_pos: .None
+        distance: 0.0f64
+        scale: 0.5f32
+        uid: 0u64
+    }
+}
+
+/// Polls a queued ping action, raycasts from the camera, and sends `PingLocationC2s` on hit.
+pub fn client_poll_ping_action(
+    mut cli: ClientState,
+    cam_pos: marrow.Vec3d,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    game_time: i64,
+    crouching: bool,
+) needs { marrow.WorldRead, marrow.Net } {
+    if !cli.ping_queued || !cli.in_world {
+        return
+    }
+    cli.ping_queued = false
+    let max_d_i: i32 = if cli.cfg.raycast_distance < cli.cfg.ping_distance {
+        cli.cfg.raycast_distance
+    } else {
+        cli.cfg.ping_distance
+    }
+    if max_d_i <= 0i32 {
+        return
+    }
+    let dir: marrow.Vec3d = camera_forward(cam_yaw, cam_pitch)
+    let .Some(hit) = trace_directional(cli.dimension, cam_pos, dir, max_d_i.to_f64(), crouching, cli.local_uuid) else {
+        // Missed raycast: intentionally do NOT update ping_sequence or last_ping_tick (v1.13.1 fix).
+        return
+    }
+    let _sent: bool = client_send_ping(mut cli, hit.pos, hit.entity, game_time)
+}
+
+/// Refreshes cached keybind info when `Input.keybinds_revision()` changes.
+pub fn client_refresh_keybinds(mut cli: ClientState) needs { marrow.Input } {
+    let rev: u64 = marrow.Input.keybinds_revision()
+    if cli.kb.valid && cli.kb.revision == rev {
+        return
+    }
+    let total: u32 = marrow.Input.keybind_count()
+    let h_ping: u64 = keybind_ping_name_hash()
+    let h_pick: u64 = key_pick_item_hash()
+    let h_list: u64 = key_player_list_hash()
+    let ping_info: Option<marrow.KeybindInfo> = .None
+    let pick_info: Option<marrow.KeybindInfo> = .None
+    let batch: [marrow.KeybindInfo; 32] = [marrow.keybind_info_empty(); 32]
+    let start: u32 = 0u32
+    while start < total {
+        let got: u32 = marrow.Input.keybinds(start, mut batch)
+        if got == 0u32 {
+            break
+        }
+        let i: u32 = 0u32
+        while i < got && i < 32u32 {
+            let info: marrow.KeybindInfo = batch[i.to_u64()]
+            if info.id_hash == h_ping {
+                ping_info = .Some(info)
+            } else if info.id_hash == h_pick {
+                pick_info = .Some(info)
+            } else if info.id_hash == h_list {
+                let idx: u32 = start + i
+                let nm: str = read_kb_text(idx, marrow.KEYBIND_TEXT_DISPLAY_NAME)
+                if !nm.is_empty() {
+                    cli.kb.player_list_name = move nm
+                }
+                let kl: str = read_kb_text(idx, marrow.KEYBIND_TEXT_KEY_LABEL)
+                if !kl.is_empty() {
+                    cli.kb.player_list_key_label = move kl
+                }
+            }
+            i += 1u32
+        }
+        start += got
+    }
+    let same: bool = match (ping_info, pick_info) {
+        (.Some(a), .Some(b)) => {
+            (a.flags & marrow.KEYBIND_FLAG_UNBOUND) == 0u32
+                && (b.flags & marrow.KEYBIND_FLAG_UNBOUND) == 0u32
+                && a.key_type == b.key_type
+                && a.key_code == b.key_code
+                && a.mod_mask == 0u16
+        },
+        _ => false,
+    }
+    cli.kb.ping_same_as_pick_item = same
+    cli.kb.revision = rev
+    cli.kb.valid = true
+}
+
+priv fn read_kb_text(index: u32, kind: u8) -> str needs { marrow.Input } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Input.keybind_text(index, kind, mut buf)
+    if n == 0u32 {
+        return ""
+    }
+    let len: u64 = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+    std.text.from_utf8_slice(buf[0u64..len]) ?? ""
+}
+
+/// Evaluates whether the ping hotkey should fire this tick, matching upstream `InputUtils.consumePingHotkey()`.
+pub fn consume_ping_hotkey(cli: ClientState, vitals: marrow.PlayerVitals) -> bool needs { marrow.Input } {
+    let pressed: bool = marrow.Input.keybind_just_pressed(keybind_ping_hash())
+    if !pressed {
+        return false
+    }
+    if !cli.kb.ping_same_as_pick_item {
+        return true
+    }
+    vitals.target_kind == marrow.TARGET_NONE
+        || (vitals.game_mode != marrow.GAME_MODE_CREATIVE && vitals.target_kind == marrow.TARGET_ENTITY)
+}
+
+/// Probes `Data.read_data_resource` for a resource-pack override of `pingwheel:textures/ping.png`
+/// (`stack_index == 1`, i.e. `getResourceStack(id).size() > 1`).
+pub fn client_refresh_custom_texture(mut cli: ClientState) needs { marrow.Data, marrow.WorldRead } {
+    let app_ep: u64 = marrow.WorldRead.appearance_epoch()
+    let data_rev: u64 = marrow.Data.data_revision()
+    if cli.probed_custom_tex && app_ep == cli.last_appearance_epoch && data_rev == cli.last_data_revision {
+        return
+    }
+    cli.probed_custom_tex = true
+    cli.last_appearance_epoch = app_ep
+    cli.last_data_revision = data_rev
+    let hdr: [u8; 32] = [0u8; 32]
+    let res: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, TEX_PING_ID, 1u32, mut hdr)
+    if res > 0i64 {
+        cli.has_custom_ping_tex = true
+        let used: u64 = if res.to_u64() > 32u64 { 32u64 } else { res.to_u64() }
+        match parse_png_ihdr_dims(hdr[0u64..used]) {
+            .Some((w, h)) => {
+                cli.custom_ping_w = w.to_f32()
+                cli.custom_ping_h = h.to_f32()
+            },
+            .None => {
+                cli.custom_ping_w = 65535.0f32
+                cli.custom_ping_h = 65535.0f32
+            },
+        }
+    } else {
+        cli.has_custom_ping_tex = false
+        cli.custom_ping_w = 1.0f32
+        cli.custom_ping_h = 1.0f32
+    }
+}
+
+/// Returns the active world game time in ticks (falling back to `Core.tick()` when `WorldInfo` is absent).
+pub fn current_game_time(dim: i32) -> i64 needs { marrow.Core, marrow.WorldRead } {
+    match marrow.WorldRead.world_info(dim) {
+        .Some(wi) => wi.game_time,
+        .None => marrow.Core.tick().to_i64(),
+    }
+}
+
+/// Builds the current frame's `FrameView` from `Gpu.camera_pose()` and `Gpu.camera_state()`.
+pub fn build_frame_view(gui_w: f32, gui_h: f32, partial_tick: f32, dim: i32) -> FrameView needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    let pose: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let cs: marrow.CameraState = marrow.Gpu.camera_state()
+    let fov: f32 = if cs.fov_deg >= 1.0f32 && cs.fov_deg <= 179.0f32 { cs.fov_deg } else { 70.0f32 }
+    let aspect: f32 = if gui_h > 0.0f32 { gui_w / gui_h } else { 16.0f32 / 9.0f32 }
+    let cam_pos: marrow.Vec3d = marrow.Vec3d { x: pose.x, y: pose.y, z: pose.z }
+    FrameView {
+        cam_pos
+        cam_yaw: pose.yaw
+        cam_pitch: pose.pitch
+        view_mat: build_view_rotation(pose.yaw, pose.pitch)
+        proj_mat: build_perspective(fov, aspect)
+        gui_w
+        gui_h
+        partial_tick
+        game_time: current_game_time(dim)
+        dim
+    }
+}
+
+/// Opens `SettingsScreen` synchronously (e.g. from `SCREEN_EVENT_OPEN_CONFIG` or hotkey).
+pub fn client_open_settings(mut cli: ClientState, over_menu: bool, in_world: bool) -> bool needs { marrow.Ui } {
+    if cli.settings.open && !marrow.Ui.is_screen_suspended() {
+        return true
+    }
+    let flags: u32 = if over_menu {
+        if in_world {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE
+        } else {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+        }
+    } else if in_world {
+        marrow.SCREEN_FLAG_PAUSE
+    } else {
+        marrow.SCREEN_FLAG_MENU_BG
+    }
+    if marrow.Ui.open_local_screen_ex(SETTINGS_SCREEN_ID, flags) {
+        cli.settings.begin_open(cli.cfg.get_channel(cli.server_ip))
+        return true
+    }
+    false
+}
+
+/// Closes `SettingsScreen` and persists any modified config (matching `SettingsScreen.removed()`).
+pub fn client_close_settings(mut cli: ClientState) needs { marrow.Ui, marrow.Save, marrow.Net } {
+    if cli.settings.open {
+        cli.settings.reset()
+        let _saved: bool = client_save_config_if_dirty(mut cli)
+        let _closed: bool = marrow.Ui.close_local_screen()
+    } else {
+        cli.settings.pending_open = false
+        cli.settings.pending_ticks = 0u8
+    }
+}
+
+/// Steps session join/leave detection, screen lifecycle, keybinds, and tracked entities once per client tick.
+pub fn client_on_tick(mut cli: ClientState) needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.Ui,
+    marrow.Gpu,
+    marrow.WorldRead,
+    marrow.Data,
+    marrow.Assets,
+    marrow.Net,
+    marrow.Save,
+} {
+    cli.tick_counter += 1u64
+    let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
+    let vitals_opt: Option<marrow.PlayerVitals> = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID)
+    let now_in_world: bool = wid.world_epoch != 0u64 || vitals_opt.is_some()
+
+    if !now_in_world {
+        if cli.in_world {
+            client_clear_pings(mut cli)
+            cli.in_world = false
+            cli.last_world_epoch = 0u64
+            cli.needs_channel_sync = false
+            cli.server_ip = ""
+            cli.local_uuid = Uuid.nil()
+            cli.self_team_ctx = .None
+        }
+    } else {
+        let joined: bool = !cli.in_world || (wid.world_epoch != 0u64 && wid.world_epoch != cli.last_world_epoch)
+        if joined {
+            client_clear_pings(mut cli)
+            cli.in_world = true
+            cli.last_world_epoch = wid.world_epoch
+            cli.server_ip = read_server_address()
+            cli.needs_channel_sync = true
+            cli.probed_custom_tex = false
+            cli.last_ping_tick = -1_000_000i64
+        }
+        cli.dimension = if wid.world_epoch != 0u64 {
+            wid.dim
+        } else {
+            marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+        }
+        if marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some((hi, lo)) {
+            cli.local_uuid = Uuid { hi, lo }
+        }
+        if (cli.tick_counter % 20u64) == 1u64 {
+            cli.server_ip = read_server_address()
+            cli.self_team_ctx = team_context_of(query_player_team_client(cli.local_uuid))
+            cli.unit_meters_tmpl = localize_or("unit.pingwheel.meters", "%sm")
+            client_refresh_custom_texture(mut cli)
+        }
+        if cli.needs_channel_sync {
+            if client_send_channel_update(cli) {
+                cli.needs_channel_sync = false
+            }
+        }
+    }
+
+    let _drained: u32 = client_drain_s2c(mut cli)
+    client_refresh_keybinds(mut cli)
+
+    // Step SettingsScreen open/close synchronization.
+    if cli.settings.open {
+        if !marrow.Ui.is_screen_suspended() {
+            if marrow.Ui.gui_screen_open() {
+                cli.settings.host_seen_open = true
+            } else if cli.settings.host_seen_open || cli.settings.open_grace_ticks == 0u8 {
+                cli.settings.reset()
+                let _saved: bool = client_save_config_if_dirty(mut cli)
+            } else {
+                cli.settings.open_grace_ticks -= 1u8
+            }
+        }
+    } else if cli.settings.pending_open {
+        if !marrow.Ui.gui_screen_open() {
+            if client_open_settings(mut cli, false, cli.in_world) {
+                return
+            }
+        }
+        if cli.settings.pending_ticks <= 1u8 {
+            cli.settings.pending_open = false
+            cli.settings.pending_ticks = 0u8
+        } else {
+            cli.settings.pending_ticks -= 1u8
+        }
+    }
+
+    if !cli.in_world {
+        return
+    }
+
+    client_tick_tracked_pings(mut cli)
+
+    if !cli.settings.open && !marrow.Ui.gui_screen_open() {
+        if vitals_opt is .Some(vitals) {
+            if consume_ping_hotkey(cli, vitals) {
+                cli.ping_queued = true
+            }
+        }
+        if marrow.Input.keybind_just_pressed(keybind_settings_hash()) {
+            let _ok: bool = client_open_settings(mut cli, false, true)
+        }
+    }
+}
+
+priv fn reply_client(body: str, is_error: bool) needs { marrow.Ui } {
+    let _ok: bool = marrow.Ui.add_client_message(with_mod_prefix(body, is_error), marrow.CLIENT_MSG_SYSTEM)
+}
+
+/// Executes `/pingwheel` on `HOOK_CLIENT_COMMAND` locally without forwarding to the server.
+pub fn client_on_command(mut cli: ClientState, text: str) needs {
+    marrow.Core,
+    marrow.Ui,
+    marrow.WorldRead,
+    marrow.Assets,
+    marrow.Net,
+    marrow.Save,
+} {
+    let parsed: ClientCmd = parse_client_command(text)
+    if parsed is .Ignore {
+        return
+    }
+    marrow.Core.cancel_event()
+    match parsed {
+        .Ignore => {},
+        .Help => {
+            reply_client(format_client_help(), false)
+        },
+        .Clear => {
+            client_clear_pings(mut cli)
+        },
+        .Config => {
+            if !client_open_settings(mut cli, false, cli.in_world) {
+                cli.settings.pending_open = true
+                cli.settings.pending_ticks = 10u8
+            }
+        },
+        .Ping { x, y, z } => {
+            let .Some((origin, yaw, pitch)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else {
+                return
+            }
+            let .Some(pos) = resolve_vec3_tokens(x, y, z, origin, yaw, pitch) else {
+                let msg: str = localize_or("command.pingwheel.ping.reject", "Invalid position for ping")
+                reply_client(msg, true)
+                return
+            }
+            let dim: i32 = cli.dimension
+            let in_bounds: bool = match marrow.WorldRead.world_info(dim) {
+                .Some(wi) => is_in_world_bounds(pos, wi.min_y, wi.height),
+                .None => is_valid_ping_pos(pos),
+            }
+            if !in_bounds {
+                let msg: str = localize_or("command.pingwheel.ping.reject", "Invalid position for ping")
+                reply_client(msg, true)
+                return
+            }
+            let gt: i64 = current_game_time(dim)
+            let _sent: bool = client_send_ping(mut cli, pos, .None, gt)
+        },
+        .ChannelGet => {
+            let cur: str = cli.cfg.get_channel(cli.server_ip)
+            if cur.is_empty() {
+                let msg: str = localize_or("command.pingwheel.channel.get.response.default", "Currently using default channel")
+                reply_client(msg, false)
+            } else {
+                let tmpl: str = localize_or("command.pingwheel.channel.get.response", "Current channel: \"%s\"")
+                let safe: str = strip_section_signs(cur)
+                reply_client(fmt_1(tmpl, "§e${safe}§r"), false)
+            }
+        },
+        .ChannelSet { name } => {
+            if utf8_char_count(name) > MAX_CHANNEL_LENGTH || !is_valid_channel(name) {
+                let tmpl: str = localize_or("command.pingwheel.channel.set.reject", "Channel names are limited to a length of %s characters")
+                reply_client(fmt_1(tmpl, "${MAX_CHANNEL_LENGTH}"), true)
+                return
+            }
+            cli.cfg.set_channel(cli.server_ip, name)
+            let _saved: bool = client_save_config_if_dirty(mut cli)
+            if name.is_empty() {
+                let msg: str = localize_or("command.pingwheel.channel.set.response.default", "Set channel to default")
+                reply_client(msg, false)
+            } else {
+                let tmpl: str = localize_or("command.pingwheel.channel.set.response", "Set channel to \"%s\"")
+                let safe: str = strip_section_signs(name)
+                reply_client(fmt_1(tmpl, "§e${safe}§r"), false)
+            }
+        },
+        .Invalid { message } => {
+            reply_client(message, true)
+        },
+    }
+}

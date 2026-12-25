@@ -1,0 +1,129 @@
+// Unofficial Marrow port of LukenSkyne/Minecraft-Ping-Wheel (MIT, v1.13.1).
+// Not made by, endorsed by, or affiliated with LukenSkyne or Mojang Studios.
+Mod {
+    id: "pingwheel"
+    name: "Ping Wheel (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.7"
+    mc: ["26.4.1"]
+    license: "MIT"
+    description: "Mark locations, entities, and dropped items for teammates with 3D-projected pings, off-screen indicators, channels, and directional sound. Unofficial Marrow port of LukenSkyne/Minecraft-Ping-Wheel (v1.13.1)."
+    icon: "assets/pingwheel/icon.png"
+    homepage: "https://github.com/MarrowMC/pingwheel"
+    issues: "https://github.com/MarrowMC/pingwheel/issues"
+    repo: "https://github.com/MarrowMC/pingwheel"
+    authors: ["MarrowMC", "Luken (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/pingwheel" },
+        Credit { name: "Luken (upstream)", role: "Author", homepage: "https://github.com/LukenSkyne/Minecraft-Ping-Wheel" },
+        Credit { name: "RXJpaw (upstream)", role: "Contributor", homepage: "https://github.com/LukenSkyne/Minecraft-Ping-Wheel" },
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/ping-wheel" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/ping-wheel" },
+    ]
+    has_config_screen: true
+    namespaces: ["pingwheel"]
+    caps: [.WorldRead, .WorldWrite, .Render, .Hud, .Input, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .HudPhase,
+        .Hud2d,
+        .Input,
+        .PlayerLeave,
+        .NetC2s,
+        .NetS2c,
+        .WorldLoad,
+        .ConfigReload,
+        .CommandExec,
+        .ClientCommand,
+        .ScreenLifecycle,
+    ]
+    commands: [
+        Command {
+            name: "pingwheel"
+            side: .Client
+            perm_level: 0
+            executable: true
+            children: [
+                "help",
+                Literal {
+                    name: "ping"
+                    children: [
+                        Arg { name: "position", kind: .Vec3, executable: true },
+                    ]
+                },
+                "clear",
+                "config",
+                Literal {
+                    name: "channel"
+                    executable: true
+                    children: [
+                        Arg { name: "channel_name", kind: .String, executable: true },
+                    ]
+                },
+            ]
+        },
+        Command {
+            name: "pingwheel:server"
+            side: .Server
+            perm_level: 2
+            executable: true
+            children: [
+                "help",
+                Literal {
+                    name: "default_channel"
+                    executable: true
+                    children: [
+                        Arg {
+                            name: "mode_name"
+                            kind: .String
+                            executable: true
+                            suggestions: ["auto", "disabled", "global", "team_only"]
+                        },
+                    ]
+                },
+                Literal {
+                    name: "player_tracking"
+                    executable: true
+                    children: [
+                        Arg { name: "state", kind: .Bool, executable: true },
+                    ]
+                },
+                Literal {
+                    name: "other_entity_tracking"
+                    executable: true
+                    children: [
+                        Arg { name: "state", kind: .Bool, executable: true },
+                    ]
+                },
+                Literal {
+                    name: "allow_spectator_ping"
+                    executable: true
+                    children: [
+                        Arg { name: "state", kind: .Bool, executable: true },
+                    ]
+                },
+                Literal {
+                    name: "regen_time"
+                    executable: true
+                    children: [
+                        Arg { name: "time", kind: .Int, min: 0, executable: true },
+                    ]
+                },
+                Literal {
+                    name: "rate_limit"
+                    executable: true
+                    children: [
+                        Arg { name: "limit", kind: .Int, min: 0, executable: true },
+                    ]
+                },
+            ]
+        },
+    ]
+    deps: []
+}

@@ -1,0 +1,547 @@
+namespace pingwheel
+
+// Zero-allocation 3D-to-2D projection, safe-zone rectangle intersection,
+// ray-AABB clipping, directional sound mapping, coordinate parsing, and
+// numeric formatting helpers matching upstream `MathUtils`, `ScreenPos`,
+// `PingView`, `DirectionalSoundInstance`, and `ClientCommandBuilder`.
+
+/// Degrees-to-radians multiplier in double precision.
+pub const DEG_TO_RAD: f64 = 0.017453292519943295f64
+
+/// 2D single-precision logical GUI coordinate.
+@derive(Copy, Eq)
+pub struct Vec2f {
+    /// Horizontal GUI coordinate in logical pixels.
+    pub x: f32
+    /// Vertical GUI coordinate in logical pixels.
+    pub y: f32
+}
+
+/// Projected logical GUI coordinate plus clip-space `w` depth (`<= 0` is behind the camera).
+@derive(Copy, Eq)
+pub struct ScreenPos {
+    /// Horizontal GUI coordinate in logical pixels.
+    pub x: f32
+    /// Vertical GUI coordinate in logical pixels.
+    pub y: f32
+    /// Clip-space homogeneous `w` depth (positive in front of camera).
+    pub depth: f32
+}
+
+/// Column-major 4x4 matrix used for exact `proj * view * rel` projection.
+@derive(Copy)
+pub struct Mat4f {
+    /// 16 column-major entries (`m[col * 4 + row]`).
+    pub m: [f32; 16]
+}
+
+/// Returns `true` when `sp` lies on or behind the camera plane (`depth <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn ScreenPos.is_behind_camera(sp: ScreenPos) -> bool {
+    !(sp.depth > 0.0f32)
+}
+
+/// Returns Euclidean distance from `sp` to `b`, or `1.0e30` when behind the camera.
+@budget(max_heap_allocs: 0)
+pub fn ScreenPos.distance_to(sp: ScreenPos, b: Vec2f) -> f32 {
+    if sp.is_behind_camera() {
+        return 1.0e30f32
+    }
+    let dx: f64 = (b.x - sp.x).to_f64()
+    let dy: f64 = (b.y - sp.y).to_f64()
+    let d: f64 = std.f64.sqrt(dx * dx + dy * dy)
+    if std.f64.is_finite(d) { d.to_f32() } else { 1.0e30f32 }
+}
+
+/// Returns `true` when `sp` lies inside the inclusive rectangle `[top_left, bottom_right]`.
+@budget(max_heap_allocs: 0)
+pub fn ScreenPos.is_in_bounds(sp: ScreenPos, top_left: Vec2f, bottom_right: Vec2f) -> bool {
+    sp.x >= top_left.x && sp.x <= bottom_right.x && sp.y >= top_left.y && sp.y <= bottom_right.y
+}
+
+/// Returns the Euclidean distance between two 3D points.
+@budget(max_heap_allocs: 0)
+pub fn vec3_dist(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
+    let dx: f64 = b.x - a.x
+    let dy: f64 = b.y - a.y
+    let dz: f64 = b.z - a.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Returns the squared Euclidean distance between two 3D points.
+@budget(max_heap_allocs: 0)
+pub fn vec3_dist_sq(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
+    let dx: f64 = b.x - a.x
+    let dy: f64 = b.y - a.y
+    let dz: f64 = b.z - a.z
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Computes Minecraft's unit forward look vector from camera `(yaw_deg, pitch_deg)`.
+///
+/// At `(0, 0)`, faces South (`+Z`). Positive pitch looks downward (`-Y`).
+@budget(max_heap_allocs: 0)
+pub fn camera_forward(yaw_deg: f32, pitch_deg: f32) -> marrow.Vec3d {
+    let yaw: f64 = yaw_deg.to_f64() * DEG_TO_RAD
+    let pitch: f64 = pitch_deg.to_f64() * DEG_TO_RAD
+    let cp: f64 = std.f64.cos(pitch)
+    let sp: f64 = std.f64.sin(pitch)
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    marrow.Vec3d { x: -sy * cp, y: -sp, z: cy * cp }
+}
+
+/// Builds Minecraft's right-handed column-major camera `viewRotationMatrix` from `(yaw_deg, pitch_deg)`.
+///
+/// Camera looks down `-Z` in view space, `+X` is right, `+Y` is up.
+/// Note (`GAP-PW-05`): will be replaced by host-supplied `Gpu.camera_matrices()` once available.
+@budget(max_heap_allocs: 0)
+pub fn build_view_rotation(yaw_deg: f32, pitch_deg: f32) -> Mat4f {
+    let yaw: f64 = yaw_deg.to_f64() * DEG_TO_RAD
+    let pitch: f64 = pitch_deg.to_f64() * DEG_TO_RAD
+    let cp: f64 = std.f64.cos(pitch)
+    let sp: f64 = std.f64.sin(pitch)
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    // Basis rows: right = (-cy, 0, -sy), up = (-sy*sp, cp, cy*sp), back = -fwd = (sy*cp, sp, -cy*cp)
+    let rx: f32 = (-cy).to_f32()
+    let ry: f32 = 0.0f32
+    let rz: f32 = (-sy).to_f32()
+    let ux: f32 = (-sy * sp).to_f32()
+    let uy: f32 = cp.to_f32()
+    let uz: f32 = (cy * sp).to_f32()
+    let bx: f32 = (sy * cp).to_f32()
+    let by: f32 = sp.to_f32()
+    let bz: f32 = (-cy * cp).to_f32()
+    Mat4f {
+        m: [
+            rx, ux, bx, 0.0f32,
+            ry, uy, by, 0.0f32,
+            rz, uz, bz, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+}
+
+/// Builds a column-major perspective projection matrix from vertical `fov_deg` and `aspect`.
+///
+/// Note (`GAP-PW-05`): excludes `bobHurt`, `bobView`, portal/nausea skew, and external `Gpu.set_fov`
+/// until `Gpu.camera_matrices()` is exposed by Marrow core.
+@budget(max_heap_allocs: 0)
+pub fn build_perspective(fov_deg: f32, aspect: f32) -> Mat4f {
+    let safe_fov: f64 = if std.f32.is_finite(fov_deg) && fov_deg >= 1.0f32 && fov_deg <= 179.0f32 {
+        fov_deg.to_f64()
+    } else {
+        70.0f64
+    }
+    let safe_aspect: f64 = if std.f32.is_finite(aspect) && aspect > 0.01f32 {
+        aspect.to_f64()
+    } else {
+        16.0f64 / 9.0f64
+    }
+    let half_tan: f64 = std.f64.tan(safe_fov * 0.5f64 * DEG_TO_RAD)
+    let f: f64 = if half_tan > 1.0e-6f64 { 1.0f64 / half_tan } else { 1.0f64 }
+    let near: f64 = 0.05f64
+    let far: f64 = 4096.0f64
+    let m00: f32 = (f / safe_aspect).to_f32()
+    let m11: f32 = f.to_f32()
+    let m22: f32 = (-(far + near) / (far - near)).to_f32()
+    let m32: f32 = (-(2.0f64 * far * near) / (far - near)).to_f32()
+    Mat4f {
+        m: [
+            m00, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, m11, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, m22, -1.0f32,
+            0.0f32, 0.0f32, m32, 0.0f32,
+        ]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mat4_mul_vec4(mat: Mat4f, x: f64, y: f64, z: f64, w: f64) -> (f64, f64, f64, f64) {
+    let m: [f32; 16] = mat.m
+    let ox: f64 = m[0u64].to_f64() * x + m[4u64].to_f64() * y + m[8u64].to_f64() * z + m[12u64].to_f64() * w
+    let oy: f64 = m[1u64].to_f64() * x + m[5u64].to_f64() * y + m[9u64].to_f64() * z + m[13u64].to_f64() * w
+    let oz: f64 = m[2u64].to_f64() * x + m[6u64].to_f64() * y + m[10u64].to_f64() * z + m[14u64].to_f64() * w
+    let ow: f64 = m[3u64].to_f64() * x + m[7u64].to_f64() * y + m[11u64].to_f64() * z + m[15u64].to_f64() * w
+    (ox, oy, oz, ow)
+}
+
+/// Projects `world_pos` into logical GUI coordinates matching upstream `MathUtils.worldToScreen`.
+@budget(max_heap_allocs: 0)
+pub fn world_to_screen(
+    world_pos: marrow.Vec3d,
+    cam_pos: marrow.Vec3d,
+    view_mat: Mat4f,
+    proj_mat: Mat4f,
+    gui_w: f32,
+    gui_h: f32,
+) -> Option<ScreenPos> {
+    if !(gui_w > 0.0f32) || !(gui_h > 0.0f32) {
+        return .None
+    }
+    let rx: f64 = world_pos.x - cam_pos.x
+    let ry: f64 = world_pos.y - cam_pos.y
+    let rz: f64 = world_pos.z - cam_pos.z
+    if !std.f64.is_finite(rx) || !std.f64.is_finite(ry) || !std.f64.is_finite(rz) {
+        return .None
+    }
+    let (vx, vy, vz, vw): (f64, f64, f64, f64) = mat4_mul_vec4(view_mat, rx, ry, rz, 1.0f64)
+    let (cx, cy, _cz, cw): (f64, f64, f64, f64) = mat4_mul_vec4(proj_mat, vx, vy, vz, vw)
+    let ndc_x: f64 = if std.f64.abs(cw) > 1.0e-7f64 { cx / cw } else { cx }
+    let ndc_y: f64 = if std.f64.abs(cw) > 1.0e-7f64 { cy / cw } else { cy }
+    let sx: f64 = gui_w.to_f64() * (0.5f64 + ndc_x * 0.5f64)
+    let sy: f64 = gui_h.to_f64() * (0.5f64 - ndc_y * 0.5f64)
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(cw) {
+        return .None
+    }
+    let depth: f32 = if std.f64.abs(cw) <= 1.0e-7f64 { 0.0f32 } else { cw.to_f32() }
+    .Some(ScreenPos { x: sx.to_f32(), y: sy.to_f32(), depth })
+}
+
+/// Computes the intersection of a ray at `angle_rad` from the center of `[left_top, right_bottom]`
+/// with that rectangle's boundary, matching upstream `MathUtils.calculateAngleRectIntersection`.
+@budget(max_heap_allocs: 0)
+pub fn calculate_angle_rect_intersection(angle_rad: f32, left_top: Vec2f, right_bottom: Vec2f) -> Vec2f {
+    let raw_w: f64 = (right_bottom.x - left_top.x).to_f64()
+    let raw_h: f64 = (right_bottom.y - left_top.y).to_f64()
+    if !(raw_w > 1.0f64) || !(raw_h > 1.0f64) {
+        return Vec2f {
+            x: (left_top.x + right_bottom.x) * 0.5f32
+            y: (left_top.y + right_bottom.y) * 0.5f32
+        }
+    }
+    let a: f64 = angle_rad.to_f64()
+    let dx: f64 = std.f64.cos(a)
+    let dy: f64 = std.f64.sin(a)
+    let nx: f64 = dx / raw_w
+    let ny: f64 = dy / raw_h
+    let cx: f64 = raw_w * 0.5f64
+    let cy: f64 = raw_h * 0.5f64
+
+    if std.f64.abs(nx) < std.f64.abs(ny) {
+        if ny < 0.0f64 {
+            let t: f64 = -cy / dy
+            let x: f64 = cx + t * dx
+            return Vec2f { x: x.to_f32() + left_top.x, y: left_top.y }
+        }
+        let t: f64 = cy / dy
+        let x: f64 = cx + t * dx
+        return Vec2f { x: x.to_f32() + left_top.x, y: right_bottom.y }
+    }
+    if nx < 0.0f64 {
+        let t: f64 = -cx / dx
+        let y: f64 = cy + t * dy
+        return Vec2f { x: left_top.x, y: y.to_f32() + left_top.y }
+    }
+    let t: f64 = cx / dx
+    let y: f64 = cy + t * dy
+    Vec2f { x: right_bottom.x, y: y.to_f32() + left_top.y }
+}
+
+/// Computes the nearest 90-degree `marrow.SPRITE_ROT_*` transform for `angle_rad` in Y-down space.
+///
+/// Used only as the temporary `Ui.sprite_ex` mapping for `arrow.png` while `GAP-PW-03`
+/// (arbitrary-angle 2D rotation in `MHP1`) is pending.
+@budget(max_heap_allocs: 0)
+pub fn nearest_quarter_turn(angle_rad: f32) -> u8 {
+    let c: f64 = std.f64.cos(angle_rad.to_f64())
+    let s: f64 = std.f64.sin(angle_rad.to_f64())
+    if std.f64.abs(c) >= std.f64.abs(s) {
+        if c >= 0.0f64 { marrow.SPRITE_ROT_0 } else { marrow.SPRITE_ROT_180 }
+    } else {
+        if s >= 0.0f64 { marrow.SPRITE_ROT_90_CW } else { marrow.SPRITE_ROT_270_CW }
+    }
+}
+
+/// Clips segment `origin + t * dir` (`t` in `[0, max_dist]`, unit `dir`) against `[bb_min, bb_max]`.
+///
+/// Matches vanilla `AABB.clip(min, max)`: returns the entry distance `t` when hitting from outside
+/// (returns `.None` when the ray starts strictly inside the box, matching `AABB.clip`).
+@budget(max_heap_allocs: 0)
+pub fn ray_aabb_clip(
+    origin: marrow.Vec3d,
+    dir: marrow.Vec3d,
+    max_dist: f64,
+    bb_min: marrow.Vec3d,
+    bb_max: marrow.Vec3d,
+) -> Option<f64> {
+    if !(max_dist > 0.0f64) || !std.f64.is_finite(max_dist) {
+        return .None
+    }
+    let tmin: f64 = 0.0f64
+    let tmax: f64 = max_dist
+
+    // X slab
+    if std.f64.abs(dir.x) < 1.0e-12f64 {
+        if origin.x < bb_min.x || origin.x > bb_max.x { return .None }
+    } else {
+        let inv: f64 = 1.0f64 / dir.x
+        let t1: f64 = (bb_min.x - origin.x) * inv
+        let t2: f64 = (bb_max.x - origin.x) * inv
+        let lo: f64 = if t1 < t2 { t1 } else { t2 }
+        let hi: f64 = if t1 < t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    // Y slab
+    if std.f64.abs(dir.y) < 1.0e-12f64 {
+        if origin.y < bb_min.y || origin.y > bb_max.y { return .None }
+    } else {
+        let inv: f64 = 1.0f64 / dir.y
+        let t1: f64 = (bb_min.y - origin.y) * inv
+        let t2: f64 = (bb_max.y - origin.y) * inv
+        let lo: f64 = if t1 < t2 { t1 } else { t2 }
+        let hi: f64 = if t1 < t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    // Z slab
+    if std.f64.abs(dir.z) < 1.0e-12f64 {
+        if origin.z < bb_min.z || origin.z > bb_max.z { return .None }
+    } else {
+        let inv: f64 = 1.0f64 / dir.z
+        let t1: f64 = (bb_min.z - origin.z) * inv
+        let t2: f64 = (bb_max.z - origin.z) * inv
+        let lo: f64 = if t1 < t2 { t1 } else { t2 }
+        let hi: f64 = if t1 < t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    if tmin <= 0.0f64 {
+        return .None
+    }
+    .Some(tmin)
+}
+
+/// Computes ping marker scale matching upstream `PingView.calculateScale()`:
+/// `max(1.0, 2.0 / pow(distance, 0.3)) * 0.5 * (ping_size / 100.0)`.
+@budget(max_heap_allocs: 0)
+pub fn calculate_ping_scale(distance: f64, ping_size_pct: i32) -> f32 {
+    let safe_dist: f64 = if std.f64.is_finite(distance) && distance > 0.001f64 {
+        distance
+    } else {
+        0.001f64
+    }
+    let raw: f64 = 2.0f64 / std.f64.pow(safe_dist, 0.3f64)
+    let clamped: f64 = if raw < 1.0f64 { 1.0f64 } else if raw > 16.0f64 { 16.0f64 } else { raw }
+    let size_mul: f64 = ping_size_pct.to_f64() / 100.0f64
+    (clamped * 0.5f64 * size_mul).to_f32()
+}
+
+/// Maps a ping's world position onto the `[0, 14]`-block directional audio sphere around `listener`,
+/// matching upstream `DirectionalSoundInstance.tick()`.
+@budget(max_heap_allocs: 0)
+pub fn map_directional_sound_pos(listener: marrow.Vec3d, target: marrow.Vec3d) -> marrow.Vec3d {
+    let dx: f64 = target.x - listener.x
+    let dy: f64 = target.y - listener.y
+    let dz: f64 = target.z - listener.z
+    let len: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if !(len > 1.0e-6f64) || !std.f64.is_finite(len) {
+        return listener
+    }
+    let capped: f64 = if len > 64.0f64 { 64.0f64 } else { len }
+    let mapped: f64 = (capped / 64.0f64) * 14.0f64
+    let s: f64 = mapped / len
+    marrow.Vec3d {
+        x: listener.x + dx * s
+        y: listener.y + dy * s
+        z: listener.z + dz * s
+    }
+}
+
+/// Multiplies the alpha byte of a packed `0xRRGGBBAA` color by `opacity` (`0.0..=1.0`).
+@budget(max_heap_allocs: 0)
+pub fn apply_opacity_rgba(rgba: u32, opacity: f32) -> u32 {
+    if opacity >= 1.0f32 {
+        return rgba
+    }
+    if !(opacity > 0.0f32) {
+        return rgba & 0xFFFF_FF00u32
+    }
+    let a: f32 = (rgba & 0xFFu32).to_f32() * opacity
+    let rounded: i32 = std.f32.floor(a + 0.5f32).to_i32()
+    let clamped: u32 = if rounded <= 0i32 { 0u32 } else if rounded >= 255i32 { 255u32 } else { rounded.to_u32() }
+    (rgba & 0xFFFF_FF00u32) | clamped
+}
+
+/// Checks `Level.isInWorldBounds(BlockPos.containing(pos))` against `min_y` and `height`.
+@budget(max_heap_allocs: 0)
+pub fn is_in_world_bounds(pos: marrow.Vec3d, min_y: i32, height: i32) -> bool {
+    if !is_valid_ping_pos(pos) {
+        return false
+    }
+    let bx: i64 = std.f64.floor(pos.x).to_i64()
+    let by: i64 = std.f64.floor(pos.y).to_i64()
+    let bz: i64 = std.f64.floor(pos.z).to_i64()
+    if bx < -MAX_WORLD_HORIZ || bx >= MAX_WORLD_HORIZ || bz < -MAX_WORLD_HORIZ || bz >= MAX_WORLD_HORIZ {
+        return false
+    }
+    if height > 0i32 {
+        let lo: i64 = min_y.to_i64()
+        let hi: i64 = lo + height.to_i64()
+        if by < lo || by >= hi {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats a non-negative distance with thousands commas and 1 decimal place (like `%,.1f`).
+pub fn format_distance_1dp(distance: f64) -> str {
+    let d: f64 = if std.f64.is_finite(distance) && distance > 0.0f64 { distance } else { 0.0f64 }
+    let capped: f64 = if d > 999_999_999.9f64 { 999_999_999.9f64 } else { d }
+    let tenths: u64 = std.f64.floor(capped * 10.0f64 + 0.5f64).to_u64()
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    let digits: str = "${whole}"
+    let raw: [u8] = digits
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + n / 3u64 + 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 && ((n - i) % 3u64) == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.push_byte('.')
+    out.push_byte((48u64 + frac).to_u8())
+    out.to_str() ?? "0.0"
+}
+
+/// Formats tenths of a second (`1..=50`) as `"X.Y"`.
+pub fn format_tenths(tenths: i32) -> str {
+    let t: i32 = if tenths < 0i32 { 0i32 } else { tenths }
+    let whole: i32 = t / 10i32
+    let frac: i32 = t % 10i32
+    "${whole}.${frac}"
+}
+
+priv fn parse_coord_num(s: str) -> Option<f64> {
+    if s.is_empty() {
+        return .None
+    }
+    let v: f64 = std.num.parse_f64(s) catch { std.Malformed { .. } => { return .None } }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_world_axis(tok: str, base: f64, center_int: bool) -> Option<f64> {
+    if tok.is_empty() || tok.starts_with("^") {
+        return .None
+    }
+    if tok.starts_with("~") {
+        if tok.len() == 1u64 {
+            return .Some(base)
+        }
+        let rest: str = tok[1u64..tok.len()].clone()
+        let .Some(delta) = parse_coord_num(rest) else { return .None }
+        let out: f64 = base + delta
+        return if std.f64.is_finite(out) { .Some(out) } else { .None }
+    }
+    let .Some(v) = parse_coord_num(tok) else { return .None }
+    let has_dot: bool = tok.contains(".")
+    let out: f64 = if center_int && !has_dot { v + 0.5f64 } else { v }
+    if std.f64.is_finite(out) { .Some(out) } else { .None }
+}
+
+priv fn parse_local_axis(tok: str) -> Option<f64> {
+    if !tok.starts_with("^") {
+        return .None
+    }
+    if tok.len() == 1u64 {
+        return .Some(0.0f64)
+    }
+    let rest: str = tok[1u64..tok.len()].clone()
+    parse_coord_num(rest)
+}
+
+/// Resolves three `Vec3Argument.vec3()` tokens (world, `~` relative, or `^` local) against
+/// `origin` and player `(yaw_deg, pitch_deg)`. Rejects mixed `^` and world/`~` coordinates.
+pub fn resolve_vec3_tokens(
+    tx: str,
+    ty: str,
+    tz: str,
+    origin: marrow.Vec3d,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> Option<marrow.Vec3d> {
+    let lx: bool = tx.starts_with("^")
+    let ly: bool = ty.starts_with("^")
+    let lz: bool = tz.starts_with("^")
+    if lx || ly || lz {
+        if !(lx && ly && lz) {
+            return .None
+        }
+        let .Some(left_d) = parse_local_axis(tx) else { return .None }
+        let .Some(up_d) = parse_local_axis(ty) else { return .None }
+        let .Some(fwd_d) = parse_local_axis(tz) else { return .None }
+        // Matches vanilla `LocalCoordinates.apply(origin, rot)` (rot.x = pitch, rot.y = yaw).
+        let yaw_p90: f64 = (yaw_deg.to_f64() + 90.0f64) * DEG_TO_RAD
+        let pitch_r: f64 = (-pitch_deg.to_f64()) * DEG_TO_RAD
+        let pitch_p90: f64 = (-pitch_deg.to_f64() + 90.0f64) * DEG_TO_RAD
+        let cy: f64 = std.f64.cos(yaw_p90)
+        let sy: f64 = std.f64.sin(yaw_p90)
+        let cp: f64 = std.f64.cos(pitch_r)
+        let sp: f64 = std.f64.sin(pitch_r)
+        let cp2: f64 = std.f64.cos(pitch_p90)
+        let sp2: f64 = std.f64.sin(pitch_p90)
+        let fx: f64 = cy * cp
+        let fy: f64 = sp
+        let fz: f64 = sy * cp
+        let ux: f64 = cy * cp2
+        let uy: f64 = sp2
+        let uz: f64 = sy * cp2
+        // left = -(fwd x up) = up x fwd
+        let lvx: f64 = uy * fz - uz * fy
+        let lvy: f64 = uz * fx - ux * fz
+        let lvz: f64 = ux * fy - uy * fx
+        let ox: f64 = origin.x + fx * fwd_d + ux * up_d + lvx * left_d
+        let oy: f64 = origin.y + fy * fwd_d + uy * up_d + lvy * left_d
+        let oz: f64 = origin.z + fz * fwd_d + uz * up_d + lvz * left_d
+        if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+            return .None
+        }
+        return .Some(marrow.Vec3d { x: ox, y: oy, z: oz })
+    }
+    let .Some(x) = parse_world_axis(tx, origin.x, true) else { return .None }
+    let .Some(y) = parse_world_axis(ty, origin.y, false) else { return .None }
+    let .Some(z) = parse_world_axis(tz, origin.z, true) else { return .None }
+    .Some(marrow.Vec3d { x, y, z })
+}
+
+/// Parses PNG IHDR `(width, height)` from the first `>= 24` bytes of a PNG file.
+@budget(max_heap_allocs: 0)
+pub fn parse_png_ihdr_dims(raw: [u8]) -> Option<(u32, u32)> {
+    if raw.len() < 24u64 {
+        return .None
+    }
+    if raw[0u64] != 0x89u8 || raw[1u64] != 0x50u8 || raw[2u64] != 0x4Eu8 || raw[3u64] != 0x47u8 {
+        return .None
+    }
+    if raw[12u64] != 'I' || raw[13u64] != 'H' || raw[14u64] != 'D' || raw[15u64] != 'R' {
+        return .None
+    }
+    let w: u32 = (raw[16u64].to_u32() << 24u32)
+        | (raw[17u64].to_u32() << 16u32)
+        | (raw[18u64].to_u32() << 8u32)
+        | raw[19u64].to_u32()
+    let h: u32 = (raw[20u64].to_u32() << 24u32)
+        | (raw[21u64].to_u32() << 16u32)
+        | (raw[22u64].to_u32() << 8u32)
+        | raw[23u64].to_u32()
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 {
+        return .None
+    }
+    .Some((w, h))
+}

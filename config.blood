@@ -1,0 +1,735 @@
+namespace pingwheel
+
+// Client and server configuration types, validation, `marrow.Save` (`.bcfg`)
+// persistence, and lossless `serverChannels` / JSON encoding matching upstream
+// `ClientConfig`, `ServerConfig`, `ChannelMode`, `PlayerInfoMode`, `TeamColorMode`,
+// and `ConfigHandler`.
+
+/// Default-channel routing mode on the server (`ServerConfig.defaultChannelMode`).
+@derive(Copy, Eq)
+pub enum ChannelMode {
+    /// Route default-channel pings within the sender's team (or among teamless players).
+    Auto
+    /// Reject pings on the default channel; require an explicit named channel.
+    Disabled
+    /// Broadcast default-channel pings to all default-channel players regardless of team.
+    Global
+    /// Reject default-channel pings unless the sender belongs to a team; route within that team.
+    TeamOnly
+}
+
+/// Returns the lowercase canonical string for `m` matching upstream `ChannelMode.toString()`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelMode.as_str(m: ChannelMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Disabled => "disabled",
+        .Global => "global",
+        .TeamOnly => "team_only",
+    }
+}
+
+/// Returns the uppercase config/JSON name for `m`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelMode.as_upper(m: ChannelMode) -> str {
+    match m {
+        .Auto => "AUTO",
+        .Disabled => "DISABLED",
+        .Global => "GLOBAL",
+        .TeamOnly => "TEAM_ONLY",
+    }
+}
+
+/// Parses a `ChannelMode` case-insensitively.
+pub fn ChannelMode.parse(s: str) -> Option<ChannelMode> {
+    let lo: str = ascii_lower(s.trim())
+    if lo == "auto" { return .Some(.Auto) }
+    if lo == "disabled" { return .Some(.Disabled) }
+    if lo == "global" { return .Some(.Global) }
+    if lo == "team_only" { return .Some(.TeamOnly) }
+    .None
+}
+
+/// Controls when and how ping author info is displayed (`ClientConfig.playerInfoMode`).
+@derive(Copy, Eq)
+pub enum PlayerInfoMode {
+    /// Show author head and name while `key.playerlist` (Tab) is held.
+    Hold
+    /// Never show author info.
+    Disabled
+    /// Always show author head and name below the ping icon.
+    Always
+    /// Show only the author's compact head beside the distance label.
+    Compact
+}
+
+/// Returns the zero-based cycle index of `m` matching upstream enum declaration order.
+@budget(max_heap_allocs: 0)
+pub fn PlayerInfoMode.to_index(m: PlayerInfoMode) -> u32 {
+    match m {
+        .Hold => 0u32,
+        .Disabled => 1u32,
+        .Always => 2u32,
+        .Compact => 3u32,
+    }
+}
+
+/// Converts a cycle index back to `PlayerInfoMode` (defaults to `Hold`).
+@budget(max_heap_allocs: 0)
+pub fn PlayerInfoMode.from_index(idx: u32) -> PlayerInfoMode {
+    match idx % 4u32 {
+        0u32 => .Hold,
+        1u32 => .Disabled,
+        2u32 => .Always,
+        _ => .Compact,
+    }
+}
+
+/// Returns the uppercase canonical name for `m`.
+@budget(max_heap_allocs: 0)
+pub fn PlayerInfoMode.as_upper(m: PlayerInfoMode) -> str {
+    match m {
+        .Hold => "HOLD",
+        .Disabled => "DISABLED",
+        .Always => "ALWAYS",
+        .Compact => "COMPACT",
+    }
+}
+
+/// Parses a `PlayerInfoMode` case-insensitively.
+pub fn PlayerInfoMode.parse(s: str) -> Option<PlayerInfoMode> {
+    let lo: str = ascii_lower(s.trim())
+    if lo == "hold" { return .Some(.Hold) }
+    if lo == "disabled" { return .Some(.Disabled) }
+    if lo == "always" { return .Some(.Always) }
+    if lo == "compact" { return .Some(.Compact) }
+    .None
+}
+
+/// Controls where vanilla team color tints are applied (`ClientConfig.teamColorMode`).
+@derive(Copy, Eq)
+pub enum TeamColorMode {
+    /// Tint both ping icon/arrow and labels.
+    Full
+    /// Never apply team color.
+    Disabled
+    /// Tint only the ping icon and off-screen arrow.
+    PingOnly
+    /// Tint only the distance and author labels.
+    LabelsOnly
+}
+
+/// Returns the zero-based cycle index of `m` matching upstream enum declaration order.
+@budget(max_heap_allocs: 0)
+pub fn TeamColorMode.to_index(m: TeamColorMode) -> u32 {
+    match m {
+        .Full => 0u32,
+        .Disabled => 1u32,
+        .PingOnly => 2u32,
+        .LabelsOnly => 3u32,
+    }
+}
+
+/// Converts a cycle index back to `TeamColorMode` (defaults to `Full`).
+@budget(max_heap_allocs: 0)
+pub fn TeamColorMode.from_index(idx: u32) -> TeamColorMode {
+    match idx % 4u32 {
+        0u32 => .Full,
+        1u32 => .Disabled,
+        2u32 => .PingOnly,
+        _ => .LabelsOnly,
+    }
+}
+
+/// Returns the uppercase canonical name for `m`.
+@budget(max_heap_allocs: 0)
+pub fn TeamColorMode.as_upper(m: TeamColorMode) -> str {
+    match m {
+        .Full => "FULL",
+        .Disabled => "DISABLED",
+        .PingOnly => "PING_ONLY",
+        .LabelsOnly => "LABELS_ONLY",
+    }
+}
+
+/// Parses a `TeamColorMode` case-insensitively.
+pub fn TeamColorMode.parse(s: str) -> Option<TeamColorMode> {
+    let lo: str = ascii_lower(s.trim())
+    if lo == "full" { return .Some(.Full) }
+    if lo == "disabled" { return .Some(.Disabled) }
+    if lo == "ping_only" { return .Some(.PingOnly) }
+    if lo == "labels_only" { return .Some(.LabelsOnly) }
+    .None
+}
+
+/// One `(server_ip, channel)` entry inside `ClientConfig.server_channels`.
+pub struct ServerChannelEntry {
+    /// Remote server address (`ServerData.ip`).
+    pub server_ip: str
+    /// Configured channel name for that server (at most 128 chars).
+    pub channel: str
+}
+
+/// Client-side configuration matching all 18 fields of upstream `ClientConfig`.
+pub struct ClientConfig {
+    /// Ping and lock sound volume percentage (`0..=100`, default `100`).
+    pub ping_volume: i32
+    /// Ping lifetime in seconds (`1..=60`, `60` = infinite, default `7`).
+    pub ping_duration: i32
+    /// Max ping place/receive distance in blocks (`0..=2048`, `0` = hidden, `2048` = infinite, default `2048`).
+    pub ping_distance: i32
+    /// Correction period in tenths of a second (`1..=50`, `50` = `5.0s` = infinite, default `10` = `1.0s`).
+    pub correction_tenths: i32
+    /// Show own correctable pings at 50% opacity (default `false`).
+    pub correction_period_visible: bool
+    /// Replace ping icon with the dropped item's icon for `ItemEntity` pings (default `true`).
+    pub item_icon_visible: bool
+    /// Show off-screen edge direction indicators (default `true`).
+    pub direction_indicator_visible: bool
+    /// Author info visibility mode (default `Hold`).
+    pub player_info_mode: PlayerInfoMode
+    /// Team color tinting mode (default `Full`).
+    pub team_color_mode: TeamColorMode
+    /// Ping marker size percentage (`40..=300`, step `10`, default `100`).
+    pub ping_size: i32
+    /// Default/singleplayer channel name (at most 128 chars, default `""`).
+    pub channel: str
+    /// Per-remote-server channel overrides keyed by `ServerData.ip`.
+    pub server_channels: Vec<ServerChannelEntry>
+    /// Hidden: crosshair lock/remove radius in logical GUI px (alias `removeRadius`, default `10`).
+    pub interaction_radius: i32
+    /// Hidden: maximum block/entity raycast distance in blocks (default `1024`).
+    pub raycast_distance: i32
+    /// Hidden: off-screen indicator left safe-zone inset in logical GUI px (default `5`).
+    pub safe_zone_left: i32
+    /// Hidden: off-screen indicator right safe-zone inset in logical GUI px (default `5`).
+    pub safe_zone_right: i32
+    /// Hidden: off-screen indicator top safe-zone inset in logical GUI px (default `5`).
+    pub safe_zone_top: i32
+    /// Hidden: off-screen indicator bottom safe-zone inset in logical GUI px (default `60`).
+    pub safe_zone_bottom: i32
+}
+
+/// Server-side configuration matching all 6 fields of upstream `ServerConfig`.
+@derive(Copy, Eq)
+pub struct ServerConfig {
+    /// Routing policy for the default (`""`) channel (default `Auto`).
+    pub default_channel_mode: ChannelMode
+    /// Whether pings on player entities keep tracking the player (default `true`).
+    pub player_tracking_enabled: bool
+    /// Whether pings on non-player entities keep tracking the entity (default `true`).
+    pub other_entity_tracking_enabled: bool
+    /// Whether players in Spectator mode may send pings (default `false`).
+    pub allow_spectator_ping: bool
+    /// Milliseconds to regenerate one ping usage (`>= 0`, default `1000`).
+    pub ms_to_regenerate: i32
+    /// Maximum burst ping usages per player (`>= 0`, `0` disables limit, default `5`).
+    pub rate_limit: i32
+}
+
+/// Returns a `ClientConfig` with exact upstream defaults.
+pub fn ClientConfig.defaults() -> ClientConfig {
+    ClientConfig {
+        ping_volume: 100i32
+        ping_duration: 7i32
+        ping_distance: 2048i32
+        correction_tenths: 10i32
+        correction_period_visible: false
+        item_icon_visible: true
+        direction_indicator_visible: true
+        player_info_mode: .Hold
+        team_color_mode: .Full
+        ping_size: 100i32
+        channel: ""
+        server_channels: Vec.new<ServerChannelEntry>()
+        interaction_radius: 10i32
+        raycast_distance: 1024i32
+        safe_zone_left: 5i32
+        safe_zone_right: 5i32
+        safe_zone_top: 5i32
+        safe_zone_bottom: 60i32
+    }
+}
+
+/// Deep-clones a `ClientConfig`.
+pub fn ClientConfig.clone_cfg(c: ClientConfig) -> ClientConfig {
+    let sc: Vec<ServerChannelEntry> = Vec.with_capacity<ServerChannelEntry>(c.server_channels.len())
+    let i: u64 = 0u64
+    while i < c.server_channels.len() {
+        sc.push(ServerChannelEntry {
+            server_ip: c.server_channels[i].server_ip.clone()
+            channel: c.server_channels[i].channel.clone()
+        })
+        i += 1u64
+    }
+    ClientConfig {
+        ping_volume: c.ping_volume
+        ping_duration: c.ping_duration
+        ping_distance: c.ping_distance
+        correction_tenths: c.correction_tenths
+        correction_period_visible: c.correction_period_visible
+        item_icon_visible: c.item_icon_visible
+        direction_indicator_visible: c.direction_indicator_visible
+        player_info_mode: c.player_info_mode
+        team_color_mode: c.team_color_mode
+        ping_size: c.ping_size
+        channel: c.channel.clone()
+        server_channels: move sc
+        interaction_radius: c.interaction_radius
+        raycast_distance: c.raycast_distance
+        safe_zone_left: c.safe_zone_left
+        safe_zone_right: c.safe_zone_right
+        safe_zone_top: c.safe_zone_top
+        safe_zone_bottom: c.safe_zone_bottom
+    }
+}
+
+/// Returns the correction period in seconds (`0.1..=5.0`).
+@budget(max_heap_allocs: 0)
+pub fn ClientConfig.correction_period_sec(c: ClientConfig) -> f32 {
+    c.correction_tenths.to_f32() * 0.1f32
+}
+
+/// Returns the correction period in ticks (`correction_tenths * 2`, since `TPS == 20`).
+@budget(max_heap_allocs: 0)
+pub fn ClientConfig.correction_period_ticks(c: ClientConfig) -> i64 {
+    (c.correction_tenths * 2i32).to_i64()
+}
+
+/// Returns `true` when the correction period is set to infinite (`>= 5.0s`).
+@budget(max_heap_allocs: 0)
+pub fn ClientConfig.is_correction_infinite(c: ClientConfig) -> bool {
+    c.correction_tenths >= MAX_CORRECTION_TENTHS
+}
+
+/// Returns the active channel for `server_ip` (`""` in singleplayer or while disconnected).
+pub fn ClientConfig.get_channel(c: ClientConfig, server_ip: str) -> str {
+    if server_ip.is_empty() {
+        return c.channel.clone()
+    }
+    let i: u64 = 0u64
+    while i < c.server_channels.len() {
+        if c.server_channels[i].server_ip == server_ip {
+            return c.server_channels[i].channel.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Sets the active channel for `server_ip` (`""` in singleplayer or while disconnected).
+pub fn ClientConfig.set_channel(mut c: ClientConfig, server_ip: str, new_channel: str) {
+    let clean: str = sanitize_channel(new_channel, MAX_CHANNEL_LENGTH)
+    if server_ip.is_empty() {
+        c.channel = move clean
+        return
+    }
+    let i: u64 = 0u64
+    while i < c.server_channels.len() {
+        if c.server_channels[i].server_ip == server_ip {
+            c.server_channels[i].channel = move clean
+            return
+        }
+        i += 1u64
+    }
+    if c.server_channels.len() >= MAX_SERVER_CHANNELS {
+        // Evict the oldest entry to stay strictly bounded.
+        let j: u64 = 1u64
+        while j < c.server_channels.len() {
+            let prev_ip: str = c.server_channels[j].server_ip.clone()
+            let prev_ch: str = c.server_channels[j].channel.clone()
+            c.server_channels[j - 1u64] = ServerChannelEntry { server_ip: move prev_ip, channel: move prev_ch }
+            j += 1u64
+        }
+        let last: u64 = c.server_channels.len() - 1u64
+        c.server_channels[last] = ServerChannelEntry { server_ip: server_ip.clone(), channel: move clean }
+        return
+    }
+    c.server_channels.push(ServerChannelEntry { server_ip: server_ip.clone(), channel: move clean })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps and sanitizes all `ClientConfig` fields (matching upstream `validate()` + safe bounds).
+pub fn ClientConfig.validate(mut c: ClientConfig) {
+    c.ping_volume = clamp_i32(c.ping_volume, 0i32, 100i32)
+    c.ping_duration = clamp_i32(c.ping_duration, 1i32, MAX_PING_DURATION)
+    c.ping_distance = clamp_i32(c.ping_distance, 0i32, MAX_PING_DISTANCE)
+    c.correction_tenths = clamp_i32(c.correction_tenths, MIN_CORRECTION_TENTHS, MAX_CORRECTION_TENTHS)
+    c.ping_size = clamp_i32(c.ping_size, MIN_PING_SIZE, MAX_PING_SIZE)
+    c.interaction_radius = clamp_i32(c.interaction_radius, 0i32, 2048i32)
+    c.raycast_distance = clamp_i32(c.raycast_distance, 0i32, 4096i32)
+    c.safe_zone_left = clamp_i32(c.safe_zone_left, 0i32, 1024i32)
+    c.safe_zone_right = clamp_i32(c.safe_zone_right, 0i32, 1024i32)
+    c.safe_zone_top = clamp_i32(c.safe_zone_top, 0i32, 1024i32)
+    c.safe_zone_bottom = clamp_i32(c.safe_zone_bottom, 0i32, 1024i32)
+    c.channel = sanitize_channel(c.channel, MAX_CHANNEL_LENGTH)
+    let i: u64 = 0u64
+    while i < c.server_channels.len() {
+        let ch: str = sanitize_channel(c.server_channels[i].channel, MAX_CHANNEL_LENGTH)
+        c.server_channels[i].channel = move ch
+        i += 1u64
+    }
+    while c.server_channels.len() > MAX_SERVER_CHANNELS {
+        let _drop = c.server_channels.pop() catch { NotFound { .. } => { break } }
+    }
+}
+
+/// Computes a deterministic 64-bit content hash for `ClientConfig` (for change-gated saves).
+pub fn ClientConfig.content_hash(c: ClientConfig) -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + c.channel.len())
+    b.push_i64(c.ping_volume.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.ping_duration.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.ping_distance.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.correction_tenths.to_i64())
+    b.push_byte('|')
+    b.push_byte(if c.correction_period_visible { '1' } else { '0' })
+    b.push_byte(if c.item_icon_visible { '1' } else { '0' })
+    b.push_byte(if c.direction_indicator_visible { '1' } else { '0' })
+    b.push_u64(c.player_info_mode.to_index().to_u64())
+    b.push_u64(c.team_color_mode.to_index().to_u64())
+    b.push_byte('|')
+    b.push_i64(c.ping_size.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.interaction_radius.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.raycast_distance.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.safe_zone_left.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.safe_zone_right.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.safe_zone_top.to_i64())
+    b.push_byte('|')
+    b.push_i64(c.safe_zone_bottom.to_i64())
+    b.push_byte('|')
+    b.push_u64(c.channel.len())
+    b.push_byte(':')
+    b.push_str(c.channel)
+    b.push_byte('|')
+    b.push_u64(c.server_channels.len())
+    let i: u64 = 0u64
+    while i < c.server_channels.len() {
+        b.push_byte(';')
+        b.push_u64(c.server_channels[i].server_ip.len())
+        b.push_byte(':')
+        b.push_str(c.server_channels[i].server_ip)
+        b.push_byte('=')
+        b.push_u64(c.server_channels[i].channel.len())
+        b.push_byte(':')
+        b.push_str(c.server_channels[i].channel)
+        i += 1u64
+    }
+    std.hash.xxh64(b.view_of(), 0x5057_4346u64)
+}
+
+/// Returns a `ServerConfig` with exact upstream defaults.
+@budget(max_heap_allocs: 0)
+pub fn ServerConfig.defaults() -> ServerConfig {
+    ServerConfig {
+        default_channel_mode: .Auto
+        player_tracking_enabled: true
+        other_entity_tracking_enabled: true
+        allow_spectator_ping: false
+        ms_to_regenerate: 1000i32
+        rate_limit: 5i32
+    }
+}
+
+/// Validates `ServerConfig` matching upstream `ServerConfig.validate()` (`msToRegenerate < 0 -> 1000`, `rateLimit < 0 -> 0`).
+@budget(max_heap_allocs: 0)
+pub fn ServerConfig.validate(mut c: ServerConfig) {
+    if c.ms_to_regenerate < 0i32 {
+        c.ms_to_regenerate = 1000i32
+    }
+    if c.rate_limit < 0i32 {
+        c.rate_limit = 0i32
+    }
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase.
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b >= 0x20u8 && b != 0x7Fu8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Encodes `server_channels` as a compact single-line JSON object string for `.bcfg` storage.
+pub fn encode_server_channels(entries: [ServerChannelEntry]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + entries.len() * 32u64)
+    out.push_byte('{')
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < entries.len() && i < MAX_SERVER_CHANNELS {
+        if !entries[i].server_ip.is_empty() {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            push_json_escaped(mut out, entries[i].server_ip)
+            out.push_byte(':')
+            push_json_escaped(mut out, entries[i].channel)
+        }
+        i += 1u64
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skip_ws(raw: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_json_str(raw: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos >= raw.len() || raw[pos] != '"' {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = pos + 1u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '"' {
+            let s: str = out.to_str() catch { std.Malformed { .. } => { return .None } }
+            return .Some((move s, i + 1u64))
+        }
+        if b == '\\' {
+            if i + 1u64 >= raw.len() {
+                return .None
+            }
+            let e: u8 = raw[i + 1u64]
+            if e == '"' || e == '\\' || e == '/' {
+                out.push_byte(e)
+                i += 2u64
+                continue
+            }
+            // Reject control escapes inside server IPs / channel names.
+            return .None
+        }
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+        if out.len() >= 1024u64 {
+            return .None
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes a JSON object string `{"ip":"channel",...}` into `Vec<ServerChannelEntry>`.
+/// Returns an empty vector on malformed input (fail-closed, never traps).
+pub fn decode_server_channels(src: str) -> Vec<ServerChannelEntry> {
+    let raw: [u8] = src
+    let out: Vec<ServerChannelEntry> = Vec.new<ServerChannelEntry>()
+    let i: u64 = skip_ws(raw, 0u64)
+    if i >= raw.len() || raw[i] != '{' {
+        return out
+    }
+    i = skip_ws(raw, i + 1u64)
+    if i < raw.len() && raw[i] == '}' {
+        return out
+    }
+    while i < raw.len() && out.len() < MAX_SERVER_CHANNELS {
+        let .Some((k, i1)) = parse_json_str(raw, i) else { return Vec.new<ServerChannelEntry>() }
+        let i2: u64 = skip_ws(raw, i1)
+        if i2 >= raw.len() || raw[i2] != ':' {
+            return Vec.new<ServerChannelEntry>()
+        }
+        let i3: u64 = skip_ws(raw, i2 + 1u64)
+        let .Some((v, i4)) = parse_json_str(raw, i3) else { return Vec.new<ServerChannelEntry>() }
+        if !k.is_empty() && k.len() <= marrow.SERVER_ADDRESS_MAX_BYTES.to_u64() {
+            let clean_v: str = sanitize_channel(v, MAX_CHANNEL_LENGTH)
+            out.push(ServerChannelEntry { server_ip: move k, channel: move clean_v })
+        }
+        let i5: u64 = skip_ws(raw, i4)
+        if i5 >= raw.len() {
+            return Vec.new<ServerChannelEntry>()
+        }
+        if raw[i5] == '}' {
+            let tail: u64 = skip_ws(raw, i5 + 1u64)
+            return if tail == raw.len() { out } else { Vec.new<ServerChannelEntry>() }
+        }
+        if raw[i5] != ',' {
+            return Vec.new<ServerChannelEntry>()
+        }
+        i = skip_ws(raw, i5 + 1u64)
+    }
+    Vec.new<ServerChannelEntry>()
+}
+
+priv fn parse_i32_or(s: str, fallback: i32) -> i32 {
+    let t: str = s.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let v: i64 = std.num.parse_i64(t) catch {
+        std.Malformed { .. } => { return fallback },
+        std.Overflow { .. } => { return fallback },
+    }
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        return fallback
+    }
+    v.to_i32()
+}
+
+priv fn parse_bool_or(s: str, fallback: bool) -> bool {
+    let lo: str = ascii_lower(s.trim())
+    if lo == "true" || lo == "1" { return true }
+    if lo == "false" || lo == "0" { return false }
+    fallback
+}
+
+priv fn parse_correction_tenths_or(s: str, fallback: i32) -> i32 {
+    let t: str = s.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let v: f64 = std.num.parse_f64(t) catch { std.Malformed { .. } => { return fallback } }
+    if !std.f64.is_finite(v) {
+        return fallback
+    }
+    let r: i64 = std.f64.floor(v * 10.0f64 + 0.5f64).to_i64()
+    if r < MIN_CORRECTION_TENTHS.to_i64() {
+        MIN_CORRECTION_TENTHS
+    } else if r > MAX_CORRECTION_TENTHS.to_i64() {
+        MAX_CORRECTION_TENTHS
+    } else {
+        r.to_i32()
+    }
+}
+
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Loads `ClientConfig` from `marrow.Save` (`<gameDir>/config/pingwheel.bcfg`).
+/// Accepts legacy `removeRadius` when `interactionRadius` is unset.
+pub fn load_client_config() -> ClientConfig needs { marrow.Save } {
+    let d: ClientConfig = ClientConfig.defaults()
+    let ir_raw: str = marrow.Save.cfg_get("interactionRadius", "")
+    let ir_val: i32 = if !ir_raw.trim().is_empty() {
+        parse_i32_or(ir_raw, d.interaction_radius)
+    } else {
+        parse_i32_or(marrow.Save.cfg_get("removeRadius", "10"), d.interaction_radius)
+    }
+    let pim: PlayerInfoMode = PlayerInfoMode.parse(marrow.Save.cfg_get("playerInfoMode", "HOLD")) ?? d.player_info_mode
+    let tcm: TeamColorMode = TeamColorMode.parse(marrow.Save.cfg_get("teamColorMode", "FULL")) ?? d.team_color_mode
+    let sc_raw: str = marrow.Save.cfg_get("serverChannels", "{}")
+    let cfg: ClientConfig = ClientConfig {
+        ping_volume: parse_i32_or(marrow.Save.cfg_get("pingVolume", "100"), d.ping_volume)
+        ping_duration: parse_i32_or(marrow.Save.cfg_get("pingDuration", "7"), d.ping_duration)
+        ping_distance: parse_i32_or(marrow.Save.cfg_get("pingDistance", "2048"), d.ping_distance)
+        correction_tenths: parse_correction_tenths_or(marrow.Save.cfg_get("correctionPeriod", "1.0"), d.correction_tenths)
+        correction_period_visible: parse_bool_or(marrow.Save.cfg_get("correctionPeriodVisible", "false"), d.correction_period_visible)
+        item_icon_visible: parse_bool_or(marrow.Save.cfg_get("itemIconVisible", "true"), d.item_icon_visible)
+        direction_indicator_visible: parse_bool_or(marrow.Save.cfg_get("directionIndicatorVisible", "true"), d.direction_indicator_visible)
+        player_info_mode: pim
+        team_color_mode: tcm
+        ping_size: parse_i32_or(marrow.Save.cfg_get("pingSize", "100"), d.ping_size)
+        channel: marrow.Save.cfg_get("channel", "")
+        server_channels: decode_server_channels(sc_raw)
+        interaction_radius: ir_val
+        raycast_distance: parse_i32_or(marrow.Save.cfg_get("raycastDistance", "1024"), d.raycast_distance)
+        safe_zone_left: parse_i32_or(marrow.Save.cfg_get("safeZoneLeft", "5"), d.safe_zone_left)
+        safe_zone_right: parse_i32_or(marrow.Save.cfg_get("safeZoneRight", "5"), d.safe_zone_right)
+        safe_zone_top: parse_i32_or(marrow.Save.cfg_get("safeZoneTop", "5"), d.safe_zone_top)
+        safe_zone_bottom: parse_i32_or(marrow.Save.cfg_get("safeZoneBottom", "60"), d.safe_zone_bottom)
+    }
+    cfg.validate()
+    cfg
+}
+
+/// Persists `ClientConfig` to `marrow.Save` (`<gameDir>/config/pingwheel.bcfg`).
+pub fn save_client_config(c: ClientConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("pingVolume", "${c.ping_volume}")
+    marrow.Save.cfg_set("pingDuration", "${c.ping_duration}")
+    marrow.Save.cfg_set("pingDistance", "${c.ping_distance}")
+    marrow.Save.cfg_set("correctionPeriod", format_tenths(c.correction_tenths))
+    marrow.Save.cfg_set("correctionPeriodVisible", bool_str(c.correction_period_visible))
+    marrow.Save.cfg_set("itemIconVisible", bool_str(c.item_icon_visible))
+    marrow.Save.cfg_set("directionIndicatorVisible", bool_str(c.direction_indicator_visible))
+    marrow.Save.cfg_set("playerInfoMode", c.player_info_mode.as_upper())
+    marrow.Save.cfg_set("teamColorMode", c.team_color_mode.as_upper())
+    marrow.Save.cfg_set("pingSize", "${c.ping_size}")
+    marrow.Save.cfg_set("channel", c.channel)
+    marrow.Save.cfg_set("serverChannels", encode_server_channels(c.server_channels.view_of()))
+    marrow.Save.cfg_set("interactionRadius", "${c.interaction_radius}")
+    marrow.Save.cfg_set("raycastDistance", "${c.raycast_distance}")
+    marrow.Save.cfg_set("safeZoneLeft", "${c.safe_zone_left}")
+    marrow.Save.cfg_set("safeZoneRight", "${c.safe_zone_right}")
+    marrow.Save.cfg_set("safeZoneTop", "${c.safe_zone_top}")
+    marrow.Save.cfg_set("safeZoneBottom", "${c.safe_zone_bottom}")
+}
+
+/// Loads `ServerConfig` from `marrow.Save` (`server.*` keys in `pingwheel.bcfg`).
+pub fn load_server_config() -> ServerConfig needs { marrow.Save } {
+    let d: ServerConfig = ServerConfig.defaults()
+    let mode: ChannelMode = ChannelMode.parse(marrow.Save.cfg_get("server.defaultChannelMode", "AUTO")) ?? d.default_channel_mode
+    let cfg: ServerConfig = ServerConfig {
+        default_channel_mode: mode
+        player_tracking_enabled: parse_bool_or(marrow.Save.cfg_get("server.playerTrackingEnabled", "true"), d.player_tracking_enabled)
+        other_entity_tracking_enabled: parse_bool_or(marrow.Save.cfg_get("server.otherEntityTrackingEnabled", "true"), d.other_entity_tracking_enabled)
+        allow_spectator_ping: parse_bool_or(marrow.Save.cfg_get("server.allowSpectatorPing", "false"), d.allow_spectator_ping)
+        ms_to_regenerate: parse_i32_or(marrow.Save.cfg_get("server.msToRegenerate", "1000"), d.ms_to_regenerate)
+        rate_limit: parse_i32_or(marrow.Save.cfg_get("server.rateLimit", "5"), d.rate_limit)
+    }
+    cfg.validate()
+    cfg
+}
+
+/// Persists `ServerConfig` to `marrow.Save` (`server.*` keys in `pingwheel.bcfg`).
+pub fn save_server_config(c: ServerConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("server.defaultChannelMode", c.default_channel_mode.as_upper())
+    marrow.Save.cfg_set("server.playerTrackingEnabled", bool_str(c.player_tracking_enabled))
+    marrow.Save.cfg_set("server.otherEntityTrackingEnabled", bool_str(c.other_entity_tracking_enabled))
+    marrow.Save.cfg_set("server.allowSpectatorPing", bool_str(c.allow_spectator_ping))
+    marrow.Save.cfg_set("server.msToRegenerate", "${c.ms_to_regenerate}")
+    marrow.Save.cfg_set("server.rateLimit", "${c.rate_limit}")
+}

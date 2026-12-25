@@ -1,0 +1,350 @@
+namespace pingwheel
+
+// Unofficial Marrow port of LukenSkyne/Minecraft-Ping-Wheel (MIT, v1.13.1).
+//
+// Anchors `LiveState` behind an 8-byte `std.Box<LiveState>` inside SDK v3
+// `marrow.StateLease<LiveAnchor>` so Windows JVM render-thread hook stack
+// frames stay tiny. `client` and `server` substates never share gameplay data
+// directly; all pings and channel updates travel over `marrow.Net`.
+
+priv const LIVE_TAG: u64 = 0x5057_484C_4C49_5631u64
+priv const LIVE_GEN: u64 = 1u64
+
+/// Heap-allocated mod state with strictly isolated client and server halves.
+pub struct LiveState {
+    /// Client-side session, active pings, config, and `SettingsScreen` state.
+    pub client: ClientState
+    /// Server-side authoritative config, channel subscriptions, and rate limiters.
+    pub server: ServerState
+}
+
+/// Compact `std.hot` anchor holding only a tag, generation, and `std.Box<LiveState>`.
+pub struct LiveAnchor {
+    /// Layout magic tag.
+    pub tag: u64
+    /// Layout generation counter.
+    pub generation: u64
+    /// Boxed heap state (8-byte pointer; never placed inline on hook stacks).
+    pub inner: std.Box<LiveState>
+}
+
+priv fn fresh_anchor() -> LiveAnchor {
+    LiveAnchor {
+        tag: LIVE_TAG
+        generation: LIVE_GEN
+        inner: std.Box.new<LiveState>(LiveState {
+            client: ClientState.new()
+            server: ServerState.new()
+        })
+    }
+}
+
+priv fn ensure_valid(mut a: LiveAnchor) {
+    if a.tag != LIVE_TAG || a.generation != LIVE_GEN {
+        a = fresh_anchor()
+    }
+}
+
+/// Lifecycle `.Init` hook: initializes boxed state and loads client/server configs from `marrow.Save`.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let ccfg: ClientConfig = load_client_config()
+    sl[0u64].client.saved_cfg_hash = ccfg.content_hash()
+    sl[0u64].client.cfg = move ccfg
+    sl[0u64].server.apply_config(load_server_config())
+    marrow.state_release<LiveAnchor>(move lease)
+    marrow.Core.log(.Info, "Init (unofficial Marrow port of Ping Wheel v${UPSTREAM_VERSION})")
+}
+
+/// Lifecycle `.Shutdown` hook: flushes pending client config, clears session state, and drops the anchor.
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    if marrow.state_try_claim<LiveAnchor>() is .Ready { lease } {
+        if lease.value.tag == LIVE_TAG && lease.value.generation == LIVE_GEN {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].client.cfg.validate()
+            let h: u64 = sl[0u64].client.cfg.content_hash()
+            if h != sl[0u64].client.saved_cfg_hash {
+                save_client_config(sl[0u64].client.cfg)
+                sl[0u64].client.saved_cfg_hash = h
+            }
+            client_reset_session(mut sl[0u64].client)
+            sl[0u64].server.reset_session()
+        }
+        marrow.state_release<LiveAnchor>(move lease)
+    }
+    marrow.state_drop<LiveAnchor>()
+}
+
+/// Shared `.ConfigReload` hook: reloads client and server configs from `marrow.Save`.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let ccfg: ClientConfig = load_client_config()
+    let prev_ch: str = sl[0u64].client.cfg.get_channel(sl[0u64].client.server_ip)
+    let next_ch: str = ccfg.get_channel(sl[0u64].client.server_ip)
+    sl[0u64].client.saved_cfg_hash = ccfg.content_hash()
+    sl[0u64].client.cfg = move ccfg
+    if sl[0u64].client.in_world && prev_ch != next_ch {
+        sl[0u64].client.needs_channel_sync = true
+    }
+    if sl[0u64].client.settings.open {
+        sl[0u64].client.settings.channel_text = move next_ch
+    }
+    sl[0u64].server.apply_config(load_server_config())
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Client `.ClientTick` hook: tracks session join/leave, drains S2C, refreshes keybinds, and steps tracked pings.
+pub fn on_client_tick() needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.Ui,
+    marrow.Gpu,
+    marrow.WorldRead,
+    marrow.Data,
+    marrow.Assets,
+    marrow.Net,
+    marrow.Save,
+} {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    client_on_tick(mut sl[0u64].client)
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Server `.ServerTick` hook: drains any queued C2S packets.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let _n: u32 = server_drain_c2s(mut sl[0u64].server)
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Client `.HudPhase` hook: updates pings, polls queued ping actions, and renders markers at `HUD_PHASE_POST_HUD`.
+pub fn on_hud_phase() needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.Ui,
+    marrow.Gpu,
+    marrow.WorldRead,
+    marrow.Net,
+} {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else {
+        return
+    }
+    if ctx.phase != marrow.HUD_PHASE_POST_HUD {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<LiveAnchor>() else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].client.in_world && (!sl[0u64].client.pings.is_empty() || sl[0u64].client.ping_queued) {
+        let gw: f32 = ctx.gui_width.to_f32()
+        let gh: f32 = ctx.gui_height.to_f32()
+        let fv: FrameView = build_frame_view(gw, gh, ctx.partial_tick, sl[0u64].client.dimension)
+        client_update_pings(mut sl[0u64].client, fv)
+        if sl[0u64].client.ping_queued {
+            let crouching: bool = match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
+                .Some(v) => (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32,
+                .None => false,
+            }
+            client_poll_ping_action(mut sl[0u64].client, fv.cam_pos, fv.cam_yaw, fv.cam_pitch, fv.game_time, crouching)
+        }
+        let tab_held: bool = marrow.Input.keybind_down(key_player_list_hash())
+        render_overlay(sl[0u64].client, gw, gh, tab_held)
+    }
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Client `.Hud2d` hook: renders `SettingsScreen` while open (and polls queued pings if F1 hides `HOOK_HUD_PHASE`).
+pub fn on_hud_2d() needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.Ui,
+    marrow.Gpu,
+    marrow.WorldRead,
+    marrow.Assets,
+    marrow.Net,
+    marrow.Save,
+} {
+    let .Ready { lease } = marrow.state_try_claim<LiveAnchor>() else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].client.ping_queued && sl[0u64].client.in_world && marrow.Core.cfg_get_str("hud.hidden", "false") == "true" {
+        let (gw, gh): (f32, f32) = marrow.Ui.viewport()
+        let fv: FrameView = build_frame_view(gw, gh, 0.0f32, sl[0u64].client.dimension)
+        client_update_pings(mut sl[0u64].client, fv)
+        if sl[0u64].client.ping_queued {
+            let crouching: bool = match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
+                .Some(v) => (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32,
+                .None => false,
+            }
+            client_poll_ping_action(mut sl[0u64].client, fv.cam_pos, fv.cam_yaw, fv.cam_pitch, fv.game_time, crouching)
+        }
+    }
+    if sl[0u64].client.settings.open && !marrow.Ui.is_screen_suspended() {
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        if sid == SETTINGS_SCREEN_ID.to_u32() || !sl[0u64].client.settings.host_seen_open {
+            if render_settings_screen(mut sl[0u64].client) {
+                client_close_settings(mut sl[0u64].client)
+            }
+        }
+    }
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Client `.Input` hook: implements two-step `Escape` while `SettingsScreen` is open.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save, marrow.Net } {
+    if !marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<LiveAnchor>() else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].client.settings.open && !marrow.Ui.is_screen_suspended() {
+        if sl[0u64].client.settings.channel_focused {
+            sl[0u64].client.settings.channel_focused = false
+            marrow.Ui.set_focus(0u64)
+        } else {
+            client_close_settings(mut sl[0u64].client)
+        }
+    }
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Server `.NetC2s` hook: drains and validates inbound `UpdateChannelC2s` and `PingLocationC2s` packets.
+pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return 0u32
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let n: u32 = server_drain_c2s(mut sl[0u64].server)
+    marrow.state_release<LiveAnchor>(move lease)
+    n
+}
+
+/// Client `.NetS2c` hook: drains and validates inbound `PingLocationS2c` packets.
+pub fn on_net_s2c() -> u32 needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead, marrow.Gpu } {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return 0u32
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let n: u32 = client_drain_s2c(mut sl[0u64].client)
+    marrow.state_release<LiveAnchor>(move lease)
+    n
+}
+
+/// Server `.PlayerLeave` hook: evicts disconnected player's channel and rate-limiter state.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let uuid_opt: Option<Uuid> = if ev.player_id != 0u32 {
+        match marrow.WorldRead.player_uuid(ev.player_id) {
+            .Some((hi, lo)) => .Some(Uuid { hi, lo }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Ready { lease } = marrow.state_try_claim<LiveAnchor>() else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    server_on_player_disconnect(mut sl[0u64].server, ev.player_id, uuid_opt)
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Server `.WorldLoad` hook: clears transient server player maps and reloads server config.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].server.reset_session()
+    sl[0u64].server.apply_config(load_server_config())
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Client `.ClientCommand` hook: handles `/pingwheel` locally without forwarding to the server.
+pub fn on_client_command() needs {
+    marrow.Core,
+    marrow.Ui,
+    marrow.WorldRead,
+    marrow.Assets,
+    marrow.Net,
+    marrow.Save,
+} {
+    let text: str = marrow.Core.command_text()
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    client_on_command(mut sl[0u64].client, text)
+    marrow.state_release<LiveAnchor>(move lease)
+}
+
+/// Server `.CommandExec` hook: handles `/pingwheel:server` (permission level 2).
+pub fn on_command_exec() -> bool needs {
+    marrow.Core,
+    marrow.WorldWrite,
+    marrow.Assets,
+    marrow.Save,
+} {
+    let cmd: marrow.CommandEvent = marrow.current_command_event()
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return false
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let handled: bool = server_on_command(mut sl[0u64].server, cmd)
+    marrow.state_release<LiveAnchor>(move lease)
+    handled
+}
+
+/// Client `.ScreenLifecycle` hook: opens `SettingsScreen` on `SCREEN_EVENT_OPEN_CONFIG` (Mod Menu).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else {
+        return
+    }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG {
+        return
+    }
+    let target: str = marrow.Core.command_text()
+    let is_self: bool = target.is_empty()
+        || target == MOD_ID
+        || ev.target_mod_hash == std.hash.xxh64(MOD_ID, 0u64)
+    if !is_self {
+        return
+    }
+    let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+    let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
+        return
+    }
+    ensure_valid(mut lease.value)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let _ok: bool = client_open_settings(mut sl[0u64].client, true, in_world)
+    marrow.state_release<LiveAnchor>(move lease)
+}

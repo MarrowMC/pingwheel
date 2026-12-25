@@ -1,0 +1,127 @@
+namespace pingwheel
+
+// Team-context and team-color policy matching upstream `TeamContext`,
+// `TeamContextHandler`, `PingView.getTeamColor`, and `TeamColorMode`.
+//
+// `GAP-PW-01` boundary: Marrow's `snap-58fc9a0b` SDK does not yet expose
+// vanilla `PlayerTeam` membership, `TeamColor.rgb()`, or formatted
+// prefix/suffix on either `.Server` or `.Client` hooks. All pure routing and
+// coloring logic below is complete and unit-tested; `query_player_team_server`
+// and `query_player_team_client` intentionally return `TeamSnapshot.none()`
+// (no fake inference, fail-closed for `ChannelMode.TEAM_ONLY`) until
+// `WorldRead.player_team` lands in Marrow core.
+
+/// Active team-grouping source matching upstream `TeamContext`.
+@derive(Copy, Eq)
+pub enum TeamContext {
+    /// Player is not in any team.
+    None
+    /// Player belongs to a vanilla scoreboard `PlayerTeam`.
+    VanillaTeam
+}
+
+/// Snapshot of one player's vanilla scoreboard team state.
+pub struct TeamSnapshot {
+    /// Whether the player currently belongs to a `PlayerTeam`.
+    pub has_team: bool
+    /// `xxh64(team.getName(), 0)` when `has_team` is `true`, else `0`.
+    pub team_hash: u64
+    /// Whether `team.getColor()` is present.
+    pub has_color: bool
+    /// 24-bit `0x00RRGGBB` team color when `has_color` is `true`.
+    pub color_rgb: u32
+    /// Optional `§`-formatted `PlayerTeam.formatNameForTeam` string (empty when unavailable).
+    pub formatted_name: str
+}
+
+/// Returns an empty `TeamSnapshot` representing no team membership.
+pub fn TeamSnapshot.none() -> TeamSnapshot {
+    TeamSnapshot {
+        has_team: false
+        team_hash: 0u64
+        has_color: false
+        color_rgb: 0x00FF_FFFFu32
+        formatted_name: ""
+    }
+}
+
+/// Returns the `TeamContext` for `snap`.
+@budget(max_heap_allocs: 0)
+pub fn team_context_of(snap: TeamSnapshot) -> TeamContext {
+    if snap.has_team { .VanillaTeam } else { .None }
+}
+
+/// Returns `true` when two players share the same team context (both teamless or same `team_hash`).
+@budget(max_heap_allocs: 0)
+pub fn in_same_team_context(a: TeamSnapshot, b: TeamSnapshot) -> bool {
+    if a.has_team != b.has_team {
+        return false
+    }
+    if !a.has_team {
+        return true
+    }
+    a.team_hash == b.team_hash
+}
+
+/// Returns `true` when a ping on the default (`""`) channel should be delivered from `sender`
+/// to `recipient` under `mode`, matching upstream `ServerCore.onPingLocation`.
+@budget(max_heap_allocs: 0)
+pub fn should_deliver_default_channel(
+    mode: ChannelMode,
+    sender: TeamSnapshot,
+    recipient: TeamSnapshot,
+) -> bool {
+    match mode {
+        .Disabled => false,
+        .Global => true,
+        .Auto => in_same_team_context(sender, recipient),
+        .TeamOnly => sender.has_team && in_same_team_context(sender, recipient),
+    }
+}
+
+/// Converts a `TeamSnapshot` color into opaque packed `0xRRGGBBAA` (defaulting to white).
+@budget(max_heap_allocs: 0)
+pub fn team_color_rgba(snap: TeamSnapshot) -> u32 {
+    if !snap.has_team || !snap.has_color {
+        return COLOR_WHITE_RGBA
+    }
+    ((snap.color_rgb & 0x00FF_FFFFu32) << 8u32) | 0xFFu32
+}
+
+/// Resolves the ping icon and off-screen arrow `0xRRGGBBAA` color for `mode`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_ping_rgba(mode: TeamColorMode, team_rgba: u32) -> u32 {
+    match mode {
+        .Full => team_rgba,
+        .PingOnly => team_rgba,
+        .LabelsOnly => COLOR_WHITE_RGBA,
+        .Disabled => COLOR_WHITE_RGBA,
+    }
+}
+
+/// Resolves the distance label `0xRRGGBBAA` color for `mode`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_label_rgba(mode: TeamColorMode, team_rgba: u32) -> u32 {
+    match mode {
+        .Full => team_rgba,
+        .LabelsOnly => team_rgba,
+        .PingOnly => COLOR_WHITE_RGBA,
+        .Disabled => COLOR_WHITE_RGBA,
+    }
+}
+
+/// Returns `true` when `mode` applies team color to labels (distance and author name).
+@budget(max_heap_allocs: 0)
+pub fn label_uses_team_color(mode: TeamColorMode) -> bool {
+    mode == TeamColorMode.Full || mode == TeamColorMode.LabelsOnly
+}
+
+/// Server-side `PlayerTeam` lookup (blocked on `GAP-PW-01`: returns `TeamSnapshot.none()`).
+pub fn query_player_team_server(_uuid: Uuid) -> TeamSnapshot {
+    TeamSnapshot.none()
+}
+
+/// Client-side `PlayerInfo.getTeam()` lookup (blocked on `GAP-PW-01`: returns `TeamSnapshot.none()`).
+pub fn query_player_team_client(_uuid: Uuid) -> TeamSnapshot {
+    TeamSnapshot.none()
+}

@@ -1,0 +1,93 @@
+namespace pingwheel
+
+// Overflow-safe, zero-allocation per-player ping rate limiter matching
+// upstream `nx.pingwheel.common.util.RateLimiter`.
+
+/// Per-player sliding-window token-bucket state using a monotonic millisecond clock.
+@derive(Copy, Eq)
+pub struct RateLimiter {
+    /// Whether at least one ping has been checked.
+    pub initialized: bool
+    /// Virtual window start timestamp in milliseconds (may be negative near epoch 0).
+    pub start_ms: i64
+}
+
+/// Shared rate-limiter policy derived from `ServerConfig`.
+@derive(Copy, Eq)
+pub struct RatePolicy {
+    /// Milliseconds required to regenerate one ping usage.
+    pub regen_ms: i64
+    /// Maximum burst window in milliseconds (`regen_ms * limit`, saturating).
+    pub window_ms: i64
+    /// Configured burst limit (`0` disables rate limiting).
+    pub limit: i32
+}
+
+priv const MAX_SAFE_MS: i64 = 1_000_000_000_000_000i64
+
+/// Builds a saturating `RatePolicy` from `ms_to_regenerate` and `rate_limit`.
+@budget(max_heap_allocs: 0)
+pub fn RatePolicy.from_config(ms_to_regenerate: i32, rate_limit: i32) -> RatePolicy {
+    let regen: i64 = if ms_to_regenerate > 0i32 { ms_to_regenerate.to_i64() } else { 0i64 }
+    let lim: i32 = if rate_limit > 0i32 { rate_limit } else { 0i32 }
+    let lim64: i64 = lim.to_i64()
+    let window: i64 = if regen == 0i64 || lim64 == 0i64 {
+        0i64
+    } else if regen > MAX_SAFE_MS / lim64 {
+        MAX_SAFE_MS
+    } else {
+        regen * lim64
+    }
+    RatePolicy { regen_ms: regen, window_ms: window, limit: lim }
+}
+
+/// Returns a fresh, uninitialized `RateLimiter`.
+@budget(max_heap_allocs: 0)
+pub fn RateLimiter.new() -> RateLimiter {
+    RateLimiter { initialized: false, start_ms: 0i64 }
+}
+
+/// Converts a monotonic nanosecond timestamp to a bounded signed millisecond timestamp.
+@budget(max_heap_allocs: 0)
+pub fn monotonic_ns_to_ms(ns: u64) -> i64 {
+    let ms: u64 = ns / 1_000_000u64
+    let cap: u64 = MAX_SAFE_MS.to_u64()
+    if ms > cap { MAX_SAFE_MS } else { ms.to_i64() }
+}
+
+/// Consumes one ping usage at `now_ms`, returning `true` when the rate limit is exceeded.
+///
+/// Matches upstream `RateLimiter.checkExceeded()`:
+/// - When `policy.limit <= 0` or `policy.regen_ms <= 0`, never rejects.
+/// - First call always succeeds with `limit - 1` burst usages remaining.
+/// - Subsequent calls clamp elapsed time to `window_ms` and require `elapsed >= regen_ms`.
+@budget(max_heap_allocs: 0)
+pub fn RateLimiter.check_exceeded(mut rl: RateLimiter, policy: RatePolicy, now_ms: i64) -> bool {
+    if policy.limit <= 0i32 || policy.regen_ms <= 0i64 {
+        return false
+    }
+    let now: i64 = if now_ms < -MAX_SAFE_MS {
+        -MAX_SAFE_MS
+    } else if now_ms > MAX_SAFE_MS {
+        MAX_SAFE_MS
+    } else {
+        now_ms
+    }
+    if !rl.initialized {
+        rl.initialized = true
+        rl.start_ms = now - policy.window_ms + policy.regen_ms
+        return false
+    }
+    let elapsed: i64 = if now <= rl.start_ms {
+        0i64
+    } else {
+        let diff: i64 = now - rl.start_ms
+        if diff > policy.window_ms { policy.window_ms } else { diff }
+    }
+    let left_over: i64 = elapsed - policy.regen_ms
+    if left_over < 0i64 {
+        return true
+    }
+    rl.start_ms = now - left_over
+    false
+}

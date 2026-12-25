@@ -1,0 +1,16 @@
+Package {
+    name: "pingwheel"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "math", caps: [] },
+        Dep { name: "theme", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "ai", caps: [] },
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+    ]
+}

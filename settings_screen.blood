@@ -1,0 +1,446 @@
+namespace pingwheel
+
+// Native Minecraft-styled `SettingsScreen` matching upstream `SettingsScreen`
+// (`OptionsSubScreen` 2-column layout inside a single recessed scrollable well,
+// built solely with `kit_vanilla` pixel-art 9-slice bevels and `marrow.Ui`).
+//
+// Sections and controls (exact upstream order):
+// - General: Ping Volume (0..100%), Ping Duration (1..60s, 60=infinite),
+//   Ping Distance (0..2048m step 16, 0=Hidden, 2048=infinite)
+// - Appearance: Ping Size (40..300% step 10), Player Info (Hold/Disabled/Always/Compact),
+//   Direction Indicator (ON/OFF), Item Icons (ON/OFF),
+//   Team Color (Full/Disabled/Ping Only/Labels Only)
+// - Ping Correction: Correction Period (0.1..5.0s step 0.1, 5.0=infinite),
+//   Visualize (ON/OFF)
+// - Ping Channel: centered single-line text field (max 128 chars, placeholder
+//   `Global` or `Synced to Vanilla Team` when in world, empty otherwise)
+// - Footer: centered `Done` button (saves on close/remove, matching upstream).
+
+priv const SCR_BACKDROP_RGBA: u32 = 0x0000_0099u32
+priv const SCR_PANEL_MAX_W: f32 = 360.0f32
+priv const SCR_PANEL_MAX_H: f32 = 304.0f32
+priv const SCR_PAD: f32 = 8.0f32
+priv const SCR_HEADER_H: f32 = 22.0f32
+priv const SCR_FOOTER_H: f32 = 30.0f32
+priv const SCR_SEC_H: f32 = 16.0f32
+priv const SCR_ROW_H: f32 = 20.0f32
+priv const SCR_ROW_GAP: f32 = 4.0f32
+priv const SCR_COL_GAP: f32 = 8.0f32
+priv const SCR_SCROLLBAR_W: f32 = 8.0f32
+priv const SCR_CHANNEL_W: f32 = 160.0f32
+
+/// Session-only state for `SettingsScreen` (never persisted to disk).
+pub struct SettingsScreenState {
+    /// `true` while `SettingsScreen` is open.
+    pub open: bool
+    /// `true` while waiting for `ChatScreen` to close after `/pingwheel config`.
+    pub pending_open: bool
+    /// Remaining ticks before discarding a stale `pending_open`.
+    pub pending_ticks: u8
+    /// `true` once the host reported `Ui.gui_screen_open() == true`.
+    pub host_seen_open: bool
+    /// Grace ticks before treating `gui_screen_open() == false` as an external close.
+    pub open_grace_ticks: u8
+    /// Current vertical scroll offset inside the recessed options well.
+    pub scroll_y: f32
+    /// Whether the `Ping Channel` text box held keyboard focus on the last frame.
+    pub channel_focused: bool
+    /// Editable text buffer for the `Ping Channel` field.
+    pub channel_text: str
+}
+
+/// Returns a closed `SettingsScreenState`.
+pub fn SettingsScreenState.new() -> SettingsScreenState {
+    SettingsScreenState {
+        open: false
+        pending_open: false
+        pending_ticks: 0u8
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        scroll_y: 0.0f32
+        channel_focused: false
+        channel_text: ""
+    }
+}
+
+/// Marks `SettingsScreen` open and loads `current_channel` into the input buffer.
+pub fn SettingsScreenState.begin_open(mut s: SettingsScreenState, current_channel: str) {
+    s.open = true
+    s.pending_open = false
+    s.pending_ticks = 0u8
+    s.host_seen_open = false
+    s.open_grace_ticks = 8u8
+    s.scroll_y = 0.0f32
+    s.channel_focused = false
+    s.channel_text = current_channel.clone()
+}
+
+/// Clears all session-only screen state (prevents ghost screens on disconnect/shutdown).
+pub fn SettingsScreenState.reset(mut s: SettingsScreenState) {
+    s.open = false
+    s.pending_open = false
+    s.pending_ticks = 0u8
+    s.host_seen_open = false
+    s.open_grace_ticks = 0u8
+    s.scroll_y = 0.0f32
+    s.channel_focused = false
+    s.channel_text = ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap_i(v: f32) -> f32 {
+    std.f32.floor(v + 0.5f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_in_rect(mx: f32, my: f32, r: marrow.Rect) -> bool {
+    mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn total_content_height() -> f32 {
+    // 4 section headers + 7 control rows + top/bottom padding + section spacing
+    4.0f32
+        + SCR_SEC_H + (SCR_ROW_H + SCR_ROW_GAP) * 2.0f32 + 2.0f32
+        + SCR_SEC_H + (SCR_ROW_H + SCR_ROW_GAP) * 3.0f32 + 2.0f32
+        + SCR_SEC_H + (SCR_ROW_H + SCR_ROW_GAP) * 1.0f32 + 2.0f32
+        + SCR_SEC_H + SCR_ROW_H + 6.0f32
+}
+
+priv fn draw_section_header(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    title: str,
+    x: f32,
+    y: f32,
+    w: f32,
+) needs { marrow.Ui } {
+    let tw: f32 = marrow.Ui.measure_text(title, 0u8, 1.0f32, 0u8)
+    let tx: f32 = snap_i(x + (w - tw) * 0.5f32)
+    let ty: f32 = snap_i(y + 4.0f32)
+    let line_y: f32 = snap_i(ty + 4.0f32)
+    let line_col: u32 = th.tokens.border_inner
+    let gap: f32 = 6.0f32
+    let left_w: f32 = tx - gap - x
+    if left_w > 6.0f32 {
+        marrow.Ui.surface(marrow.rect(x, line_y, left_w, 1.0f32), flat_rect_style(line_col))
+    }
+    let right_x: f32 = tx + tw + gap
+    let right_w: f32 = (x + w) - right_x
+    if right_w > 6.0f32 {
+        marrow.Ui.surface(marrow.rect(right_x, line_y, right_w, 1.0f32), flat_rect_style(line_col))
+    }
+    kit_vanilla.mc_label_styled_sdk(id, title, tx, ty, 1.0f32, th.tokens.text_secondary, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flat_rect_style(rgba: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: rgba
+        rgba1: 0u32
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    }
+}
+
+priv fn format_volume_label(vol: i32) -> str needs { marrow.Assets } {
+    let tmpl: str = localize_or("settings.pingwheel.ping_volume", "Ping Volume: %s")
+    if vol <= 0i32 {
+        return fmt_1(tmpl, localize_or("options.off", "OFF"))
+    }
+    let pct: str = fmt_1(localize_or("unit.pingwheel.percent", "%s%%"), "${vol}")
+    fmt_1(tmpl, pct)
+}
+
+priv fn format_duration_label(dur: i32) -> str needs { marrow.Assets } {
+    let tmpl: str = localize_or("settings.pingwheel.ping_duration", "Ping Duration: %s")
+    if dur >= MAX_PING_DURATION {
+        return fmt_1(tmpl, localize_or("value.pingwheel.infinite", "∞"))
+    }
+    let sec: str = fmt_1(localize_or("unit.pingwheel.seconds", "%ss"), "${dur}")
+    fmt_1(tmpl, sec)
+}
+
+priv fn format_distance_label(dist: i32) -> str needs { marrow.Assets } {
+    let tmpl: str = localize_or("settings.pingwheel.ping_distance", "Ping Distance: %s")
+    if dist <= 0i32 {
+        return fmt_1(tmpl, localize_or("value.pingwheel.hidden", "Hidden"))
+    }
+    if dist >= MAX_PING_DISTANCE {
+        return fmt_1(tmpl, localize_or("value.pingwheel.infinite", "∞"))
+    }
+    let m: str = fmt_1(localize_or("unit.pingwheel.meters", "%sm"), "${dist}")
+    fmt_1(tmpl, m)
+}
+
+priv fn format_size_label(sz: i32) -> str needs { marrow.Assets } {
+    let tmpl: str = localize_or("settings.pingwheel.ping_size", "Ping Size: %s")
+    let pct: str = fmt_1(localize_or("unit.pingwheel.percent", "%s%%"), "${sz}")
+    fmt_1(tmpl, pct)
+}
+
+priv fn format_correction_label(tenths: i32) -> str needs { marrow.Assets } {
+    let tmpl: str = localize_or("settings.pingwheel.correction_period", "Correction Period: %s")
+    if tenths >= MAX_CORRECTION_TENTHS {
+        return fmt_1(tmpl, localize_or("value.pingwheel.infinite", "∞"))
+    }
+    let sec: str = fmt_1(localize_or("unit.pingwheel.seconds", "%ss"), format_tenths(tenths))
+    fmt_1(tmpl, sec)
+}
+
+priv fn channel_placeholder(in_world: bool, ctx: TeamContext) -> str needs { marrow.Assets } {
+    if !in_world {
+        return ""
+    }
+    match ctx {
+        .None => localize_or("value.pingwheel.global", "Global"),
+        .VanillaTeam => {
+            let tmpl: str = localize_or("settings.pingwheel.channel.placeholder", "Synced to %s")
+            let vt: str = localize_or("value.pingwheel.vanilla_team", "Vanilla Team")
+            fmt_1(tmpl, vt)
+        },
+    }
+}
+
+priv fn render_bool_button(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: bool,
+    r: marrow.Rect,
+) -> bool needs { marrow.Ui, marrow.Assets } {
+    let opts: [str; 2] = [
+        localize_or("options.off", "OFF"),
+        localize_or("options.on", "ON"),
+    ]
+    let cur: u32 = if val { 1u32 } else { 0u32 }
+    let next: u32 = kit_vanilla.mc_cycle_button_sdk(th, id, label, opts, cur, r)
+    next != 0u32
+}
+
+/// Renders `SettingsScreen` inside `HOOK_HUD_2D`. Returns `true` when the user clicked `Done`.
+pub fn render_settings_screen(mut cli: ClientState) -> bool needs {
+    marrow.Core,
+    marrow.Ui,
+    marrow.Input,
+    marrow.Assets,
+} {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !(vw >= 180.0f32) || !(vh >= 120.0f32) {
+        return false
+    }
+    let hc: bool = marrow.Core.cfg_get_str("ui.high_contrast", "false") == "true"
+    let th: kit_vanilla.VanillaTheme = if hc {
+        kit_vanilla.VanillaTheme.high_contrast()
+    } else {
+        kit_vanilla.VanillaTheme.dark()
+    }
+
+    let full_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vw, vh)
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+    marrow.Ui.surface(full_r, flat_rect_style(SCR_BACKDROP_RGBA))
+    let _bg: marrow.Interaction = marrow.Ui.sense("pingwheel.cfg.backdrop", marrow.UiRole.Panel, "", full_r)
+    marrow.Ui.capture_mouse()
+
+    let panel_w: f32 = snap_i(math.clamp_f32(vw - 24.0f32, 240.0f32, SCR_PANEL_MAX_W))
+    let panel_h: f32 = snap_i(math.clamp_f32(vh - 20.0f32, 120.0f32, SCR_PANEL_MAX_H))
+    let panel_x: f32 = snap_i((vw - panel_w) * 0.5f32)
+    let panel_y: f32 = snap_i((vh - panel_h) * 0.5f32)
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+
+    marrow.Ui.r#region("pingwheel.cfg.region", panel_r, true)
+
+    let title: str = localize_or("settings.pingwheel.title", "Ping Wheel Settings")
+    kit_vanilla.container_panel_sdk(th, "pingwheel.cfg.panel", title, panel_r)
+
+    let well_r: marrow.Rect = marrow.rect(
+        panel_x + SCR_PAD,
+        panel_y + SCR_HEADER_H,
+        panel_w - SCR_PAD * 2.0f32,
+        panel_h - SCR_HEADER_H - SCR_FOOTER_H,
+    )
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "pingwheel.cfg.well", well_r)
+
+    let content_h: f32 = total_content_height()
+    let needs_scroll: bool = content_h > inner.h
+    let list_w: f32 = if needs_scroll { inner.w - SCR_SCROLLBAR_W - 2.0f32 } else { inner.w }
+    let list_r: marrow.Rect = marrow.rect(inner.x, inner.y, list_w, inner.h)
+
+    if needs_scroll {
+        let wheel_y: f32 = marrow.Ui.scroll_offset("pingwheel.cfg.scroll", inner, content_h, inner.h, 18.0f32)
+        let track_r: marrow.Rect = marrow.rect(inner.x + inner.w - SCR_SCROLLBAR_W, inner.y, SCR_SCROLLBAR_W, inner.h)
+        let next_y: f32 = kit_vanilla.mc_scrollbar_sdk(th, "pingwheel.cfg.scrollbar", track_r, inner.h, content_h, wheel_y)
+        if next_y != wheel_y {
+            marrow.Ui.set_scroll_offset("pingwheel.cfg.scroll", next_y)
+        }
+        cli.settings.scroll_y = next_y
+    } else {
+        cli.settings.scroll_y = 0.0f32
+    }
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let in_list: bool = pt_in_rect(mx, my, list_r)
+    let tip_body: str = ""
+
+    marrow.Ui.push_clip(list_r)
+    let row_x: f32 = snap_i(list_r.x + 6.0f32)
+    let row_w: f32 = snap_i(list_r.w - 12.0f32)
+    let col_w: f32 = snap_i((row_w - SCR_COL_GAP) * 0.5f32)
+    let col1_x: f32 = row_x
+    let col2_x: f32 = row_x + row_w - col_w
+    let y: f32 = snap_i(list_r.y + 4.0f32 - cli.settings.scroll_y)
+
+    // --- Section 1: General ---
+    draw_section_header(th, "pingwheel.cfg.sec.general", localize_or("settings.pingwheel.section.general", "General"), row_x, y, row_w)
+    y += SCR_SEC_H
+
+    let r_vol: marrow.Rect = marrow.rect(col1_x, y, col_w, SCR_ROW_H)
+    let v_cur: f32 = cli.cfg.ping_volume.to_f32()
+    let v_next: f32 = kit_vanilla.mc_slider_sdk(th, "pingwheel.cfg.ping_volume", format_volume_label(cli.cfg.ping_volume), v_cur, 0.0f32, 100.0f32, 1.0f32, r_vol)
+    if std.f32.is_finite(v_next) {
+        cli.cfg.ping_volume = std.f32.floor(math.clamp_f32(v_next, 0.0f32, 100.0f32) + 0.5f32).to_i32()
+    }
+
+    let r_dur: marrow.Rect = marrow.rect(col2_x, y, col_w, SCR_ROW_H)
+    let d_cur: f32 = cli.cfg.ping_duration.to_f32()
+    let d_next: f32 = kit_vanilla.mc_slider_sdk(th, "pingwheel.cfg.ping_duration", format_duration_label(cli.cfg.ping_duration), d_cur, 1.0f32, MAX_PING_DURATION.to_f32(), 1.0f32, r_dur)
+    if std.f32.is_finite(d_next) {
+        cli.cfg.ping_duration = std.f32.floor(math.clamp_f32(d_next, 1.0f32, MAX_PING_DURATION.to_f32()) + 0.5f32).to_i32()
+    }
+    y += SCR_ROW_H + SCR_ROW_GAP
+
+    let r_dist: marrow.Rect = marrow.rect(col1_x, y, col_w, SCR_ROW_H)
+    let dist_cur: f32 = cli.cfg.ping_distance.to_f32()
+    let dist_next: f32 = kit_vanilla.mc_slider_sdk(th, "pingwheel.cfg.ping_distance", format_distance_label(cli.cfg.ping_distance), dist_cur, 0.0f32, MAX_PING_DISTANCE.to_f32(), 16.0f32, r_dist)
+    if std.f32.is_finite(dist_next) && std.f32.abs(dist_next - dist_cur) > 0.01f32 {
+        let steps: i32 = std.f32.floor(math.clamp_f32(dist_next, 0.0f32, MAX_PING_DISTANCE.to_f32()) / 16.0f32 + 0.5f32).to_i32()
+        cli.cfg.ping_distance = steps * 16i32
+    }
+    if in_list && pt_in_rect(mx, my, r_dist) {
+        tip_body = localize_or("settings.pingwheel.ping_distance.tooltip", "How far away you can place and see pings")
+    }
+    y += SCR_ROW_H + SCR_ROW_GAP + 2.0f32
+
+    // --- Section 2: Appearance ---
+    draw_section_header(th, "pingwheel.cfg.sec.appearance", localize_or("settings.pingwheel.section.appearance", "Appearance"), row_x, y, row_w)
+    y += SCR_SEC_H
+
+    let r_sz: marrow.Rect = marrow.rect(col1_x, y, col_w, SCR_ROW_H)
+    let sz_cur: f32 = cli.cfg.ping_size.to_f32()
+    let sz_next: f32 = kit_vanilla.mc_slider_sdk(th, "pingwheel.cfg.ping_size", format_size_label(cli.cfg.ping_size), sz_cur, MIN_PING_SIZE.to_f32(), MAX_PING_SIZE.to_f32(), 10.0f32, r_sz)
+    if std.f32.is_finite(sz_next) && std.f32.abs(sz_next - sz_cur) > 0.01f32 {
+        let steps: i32 = std.f32.floor(math.clamp_f32(sz_next, MIN_PING_SIZE.to_f32(), MAX_PING_SIZE.to_f32()) / 10.0f32 + 0.5f32).to_i32()
+        cli.cfg.ping_size = steps * 10i32
+    }
+
+    let r_pim: marrow.Rect = marrow.rect(col2_x, y, col_w, SCR_ROW_H)
+    let pim_lbl: str = localize_or("settings.pingwheel.player_info_mode", "Player Info")
+    let pim_opts: [str; 4] = [
+        localize_or("value.pingwheel.hold", "Hold"),
+        localize_or("value.pingwheel.disabled", "Disabled"),
+        localize_or("value.pingwheel.always", "Always"),
+        localize_or("value.pingwheel.compact", "Compact"),
+    ]
+    let pim_next: u32 = kit_vanilla.mc_cycle_button_sdk(th, "pingwheel.cfg.player_info_mode", pim_lbl, pim_opts, cli.cfg.player_info_mode.to_index(), r_pim)
+    cli.cfg.player_info_mode = PlayerInfoMode.from_index(pim_next)
+    if in_list && pt_in_rect(mx, my, r_pim) && cli.cfg.player_info_mode == PlayerInfoMode.Hold {
+        let tmpl: str = localize_or("settings.pingwheel.player_info_mode.hold.tooltip", "Player Info is shown when the \"%s\" (%s) Key Bind is held")
+        tip_body = fmt_2(tmpl, cli.kb.player_list_name, cli.kb.player_list_key_label)
+    }
+    y += SCR_ROW_H + SCR_ROW_GAP
+
+    let r_dir: marrow.Rect = marrow.rect(col1_x, y, col_w, SCR_ROW_H)
+    let dir_lbl: str = localize_or("settings.pingwheel.direction_indicator_visible", "Direction Indicator")
+    cli.cfg.direction_indicator_visible = render_bool_button(th, "pingwheel.cfg.direction_indicator", dir_lbl, cli.cfg.direction_indicator_visible, r_dir)
+    if in_list && pt_in_rect(mx, my, r_dir) {
+        tip_body = localize_or("settings.pingwheel.direction_indicator_visible.tooltip", "Show arrows pointing toward off-screen pings")
+    }
+
+    let r_item: marrow.Rect = marrow.rect(col2_x, y, col_w, SCR_ROW_H)
+    let item_lbl: str = localize_or("settings.pingwheel.item_icon_visible", "Item Icons")
+    cli.cfg.item_icon_visible = render_bool_button(th, "pingwheel.cfg.item_icon_visible", item_lbl, cli.cfg.item_icon_visible, r_item)
+    y += SCR_ROW_H + SCR_ROW_GAP
+
+    let r_tcm: marrow.Rect = marrow.rect(col1_x, y, col_w, SCR_ROW_H)
+    let tcm_lbl: str = localize_or("settings.pingwheel.team_color_mode", "Team Color")
+    let tcm_opts: [str; 4] = [
+        localize_or("value.pingwheel.full", "Full"),
+        localize_or("value.pingwheel.disabled", "Disabled"),
+        localize_or("value.pingwheel.ping_only", "Ping Only"),
+        localize_or("value.pingwheel.labels_only", "Labels Only"),
+    ]
+    let tcm_next: u32 = kit_vanilla.mc_cycle_button_sdk(th, "pingwheel.cfg.team_color_mode", tcm_lbl, tcm_opts, cli.cfg.team_color_mode.to_index(), r_tcm)
+    cli.cfg.team_color_mode = TeamColorMode.from_index(tcm_next)
+    y += SCR_ROW_H + SCR_ROW_GAP + 2.0f32
+
+    // --- Section 3: Ping Correction ---
+    draw_section_header(th, "pingwheel.cfg.sec.correction", localize_or("settings.pingwheel.section.correction", "Ping Correction"), row_x, y, row_w)
+    y += SCR_SEC_H
+
+    let r_cp: marrow.Rect = marrow.rect(col1_x, y, col_w, SCR_ROW_H)
+    let cp_cur: f32 = cli.cfg.correction_tenths.to_f32()
+    let cp_next: f32 = kit_vanilla.mc_slider_sdk(th, "pingwheel.cfg.correction_period", format_correction_label(cli.cfg.correction_tenths), cp_cur, MIN_CORRECTION_TENTHS.to_f32(), MAX_CORRECTION_TENTHS.to_f32(), 1.0f32, r_cp)
+    if std.f32.is_finite(cp_next) {
+        cli.cfg.correction_tenths = std.f32.floor(math.clamp_f32(cp_next, MIN_CORRECTION_TENTHS.to_f32(), MAX_CORRECTION_TENTHS.to_f32()) + 0.5f32).to_i32()
+    }
+    if in_list && pt_in_rect(mx, my, r_cp) {
+        tip_body = localize_or("settings.pingwheel.correction_period.tooltip", "During this time, a new ping replaces your previous ping")
+    }
+
+    let r_cpv: marrow.Rect = marrow.rect(col2_x, y, col_w, SCR_ROW_H)
+    let cpv_lbl: str = localize_or("settings.pingwheel.correction_period_visible", "Visualize")
+    cli.cfg.correction_period_visible = render_bool_button(th, "pingwheel.cfg.correction_period_visible", cpv_lbl, cli.cfg.correction_period_visible, r_cpv)
+    if in_list && pt_in_rect(mx, my, r_cpv) {
+        tip_body = localize_or("settings.pingwheel.correction_period_visible.tooltip", "Show pings at half opacity while they can still be corrected")
+    }
+    y += SCR_ROW_H + SCR_ROW_GAP + 2.0f32
+
+    // --- Section 4: Ping Channel ---
+    let ch_lbl: str = localize_or("settings.pingwheel.channel", "Ping Channel")
+    draw_section_header(th, "pingwheel.cfg.sec.channel", ch_lbl, row_x, y, row_w)
+    y += SCR_SEC_H
+
+    let ch_w: f32 = if row_w < SCR_CHANNEL_W { row_w } else { SCR_CHANNEL_W }
+    let ch_x: f32 = snap_i(row_x + (row_w - ch_w) * 0.5f32)
+    let r_ch: marrow.Rect = marrow.rect(ch_x, y, ch_w, SCR_ROW_H)
+    let ph: str = channel_placeholder(cli.in_world, cli.self_team_ctx)
+    let edit_res: marrow.InputResult = marrow.Ui.text_edit(
+        "pingwheel.cfg.channel",
+        cli.settings.channel_text,
+        ph,
+        MAX_CHANNEL_BYTES.to_u32(),
+        r_ch,
+        0u8,
+    )
+    if edit_res.changed {
+        let clean: str = sanitize_channel(edit_res.value, MAX_CHANNEL_LENGTH)
+        cli.cfg.set_channel(cli.server_ip, clean)
+        cli.settings.channel_text = move clean
+    }
+    cli.settings.channel_focused = edit_res.focused
+    if in_list && pt_in_rect(mx, my, r_ch) {
+        tip_body = localize_or("settings.pingwheel.channel.tooltip", "You only send and receive Pings to and from players on the same channel")
+    }
+
+    marrow.Ui.pop_clip()
+
+    // --- Footer: centered Done button ---
+    let done_w: f32 = snap_i(math.clamp_f32(panel_w - 32.0f32, 100.0f32, 160.0f32))
+    let done_h: f32 = 20.0f32
+    let done_x: f32 = snap_i(panel_x + (panel_w - done_w) * 0.5f32)
+    let done_y: f32 = snap_i(panel_y + panel_h - 25.0f32)
+    let done_lbl: str = localize_or("gui.done", "Done")
+    let done_clicked: bool = kit_vanilla.mc_button_sdk(th, "pingwheel.cfg.done", done_lbl, true, marrow.rect(done_x, done_y, done_w, done_h))
+
+    if !tip_body.is_empty() && !cli.settings.channel_focused {
+        let empty_lines: [str; 0] = []
+        kit_vanilla.mc_tooltip_themed_sdk(th, "pingwheel.cfg.tooltip", tip_body, empty_lines)
+    }
+
+    marrow.Ui.pop_layer()
+    done_clicked
+}

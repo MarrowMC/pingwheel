@@ -1,0 +1,313 @@
+namespace pingwheel
+
+// Parsers and formatters for `/pingwheel` (client) and `/pingwheel:server`
+// (server, permission level 2), matching upstream `ClientCommandBuilder` and
+// `ServerCommandBuilder` (plus upstream `810e68b5` world-bounds check).
+
+/// Parsed `/pingwheel` client command.
+pub enum ClientCmd {
+    /// Not a `/pingwheel` command; pass through untouched.
+    Ignore
+    /// `/pingwheel` or `/pingwheel help`.
+    Help
+    /// `/pingwheel ping <x> <y> <z>`.
+    Ping { x: str, y: str, z: str }
+    /// `/pingwheel clear`.
+    Clear
+    /// `/pingwheel config`.
+    Config
+    /// `/pingwheel channel`.
+    ChannelGet
+    /// `/pingwheel channel <channel_name>`.
+    ChannelSet { name: str }
+    /// Malformed `/pingwheel` invocation with user-facing error text.
+    Invalid { message: str }
+}
+
+/// Parsed `/pingwheel:server` server command.
+pub enum ServerCmd {
+    /// Not a `/pingwheel:server` command; pass through untouched.
+    Ignore
+    /// `/pingwheel:server` or `/pingwheel:server help`.
+    Help
+    /// `/pingwheel:server default_channel`.
+    DefaultChannelGet
+    /// `/pingwheel:server default_channel <mode_name>`.
+    DefaultChannelSet { raw_mode: str }
+    /// `/pingwheel:server player_tracking`.
+    PlayerTrackingGet
+    /// `/pingwheel:server player_tracking <bool>`.
+    PlayerTrackingSet { value: bool }
+    /// `/pingwheel:server other_entity_tracking`.
+    OtherEntityTrackingGet
+    /// `/pingwheel:server other_entity_tracking <bool>`.
+    OtherEntityTrackingSet { value: bool }
+    /// `/pingwheel:server allow_spectator_ping`.
+    AllowSpectatorGet
+    /// `/pingwheel:server allow_spectator_ping <bool>`.
+    AllowSpectatorSet { value: bool }
+    /// `/pingwheel:server regen_time`.
+    RegenTimeGet
+    /// `/pingwheel:server regen_time <ms>`.
+    RegenTimeSet { value: i32 }
+    /// `/pingwheel:server rate_limit`.
+    RateLimitGet
+    /// `/pingwheel:server rate_limit <limit>`.
+    RateLimitSet { value: i32 }
+    /// Malformed `/pingwheel:server` invocation.
+    Invalid { message: str }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skip_spaces(raw: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn read_word(raw: [u8], pos: u64) -> (str, u64) {
+    let start: u64 = skip_spaces(raw, pos)
+    let i: u64 = start
+    while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' {
+        i += 1u64
+    }
+    let s: str = std.text.from_utf8_slice(raw[start..i]) ?? ""
+    (move s, i)
+}
+
+/// Parses a Brigadier `StringArgument.string()` (single- or double-quoted with `\` escapes, or unquoted word).
+pub fn read_brigadier_string(raw: [u8], pos: u64) -> Option<(str, u64)> {
+    let start: u64 = skip_spaces(raw, pos)
+    if start >= raw.len() {
+        return .None
+    }
+    let q: u8 = raw[start]
+    if q == '"' || q == '\'' {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = start + 1u64
+        while i < raw.len() {
+            let b: u8 = raw[i]
+            if b == '\\' {
+                if i + 1u64 >= raw.len() {
+                    return .None
+                }
+                let nxt: u8 = raw[i + 1u64]
+                if nxt == q || nxt == '\\' {
+                    out.push_byte(nxt)
+                    i += 2u64
+                    continue
+                }
+                return .None
+            }
+            if b == q {
+                let s: str = out.to_str() catch { std.Malformed { .. } => { return .None } }
+                return .Some((move s, i + 1u64))
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        return .None
+    }
+    let i: u64 = start
+    while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' {
+        i += 1u64
+    }
+    let s: str = std.text.from_utf8_slice(raw[start..i]) catch { std.Malformed { .. } => { return .None } }
+    .Some((move s, i))
+}
+
+priv fn strip_leading_slash(text: str) -> str {
+    let t: str = text.trim()
+    if t.starts_with("/") {
+        t[1u64..t.len()].clone()
+    } else {
+        t
+    }
+}
+
+/// Parses a raw client command string (with or without leading `/`) into `ClientCmd`.
+pub fn parse_client_command(text: str) -> ClientCmd {
+    let clean: str = strip_leading_slash(text)
+    let raw: [u8] = clean
+    let (root, p0): (str, u64) = read_word(raw, 0u64)
+    if root != "pingwheel" {
+        return .Ignore
+    }
+    let p1: u64 = skip_spaces(raw, p0)
+    if p1 >= raw.len() {
+        return .Help
+    }
+    let (sub, p2): (str, u64) = read_word(raw, p1)
+    let p3: u64 = skip_spaces(raw, p2)
+    if sub == "help" {
+        return if p3 >= raw.len() { .Help } else { .Invalid { message: "Usage: /pingwheel help" } }
+    }
+    if sub == "clear" {
+        return if p3 >= raw.len() { .Clear } else { .Invalid { message: "Usage: /pingwheel clear" } }
+    }
+    if sub == "config" {
+        return if p3 >= raw.len() { .Config } else { .Invalid { message: "Usage: /pingwheel config" } }
+    }
+    if sub == "ping" {
+        let (tx, a1): (str, u64) = read_word(raw, p3)
+        let (ty, a2): (str, u64) = read_word(raw, a1)
+        let (tz, a3): (str, u64) = read_word(raw, a2)
+        if tx.is_empty() || ty.is_empty() || tz.is_empty() || skip_spaces(raw, a3) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel ping <x> <y> <z>" }
+        }
+        return .Ping { x: move tx, y: move ty, z: move tz }
+    }
+    if sub == "channel" {
+        if p3 >= raw.len() {
+            return .ChannelGet
+        }
+        let .Some((name, end_p)) = read_brigadier_string(raw, p3) else {
+            return .Invalid { message: "Usage: /pingwheel channel <channel_name>" }
+        }
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel channel <channel_name>" }
+        }
+        return .ChannelSet { name: move name }
+    }
+    .Invalid { message: "Unknown subcommand. Use /pingwheel help" }
+}
+
+priv fn parse_strict_bool(s: str) -> Option<bool> {
+    if s == "true" { return .Some(true) }
+    if s == "false" { return .Some(false) }
+    .None
+}
+
+priv fn parse_non_neg_i32(s: str) -> Option<i32> {
+    if s.is_empty() {
+        return .None
+    }
+    let v: i64 = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    if v < 0i64 || v > 2_147_483_647i64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+/// Parses a raw server command string (with or without leading `/`) into `ServerCmd`.
+pub fn parse_server_command(text: str) -> ServerCmd {
+    let clean: str = strip_leading_slash(text)
+    let raw: [u8] = clean
+    let (root, p0): (str, u64) = read_word(raw, 0u64)
+    if root != "pingwheel:server" {
+        return .Ignore
+    }
+    let p1: u64 = skip_spaces(raw, p0)
+    if p1 >= raw.len() {
+        return .Help
+    }
+    let (sub, p2): (str, u64) = read_word(raw, p1)
+    let p3: u64 = skip_spaces(raw, p2)
+    if sub == "help" {
+        return if p3 >= raw.len() { .Help } else { .Invalid { message: "Usage: /pingwheel:server help" } }
+    }
+    if sub == "default_channel" {
+        if p3 >= raw.len() {
+            return .DefaultChannelGet
+        }
+        let .Some((mode_s, end_p)) = read_brigadier_string(raw, p3) else {
+            return .Invalid { message: "Usage: /pingwheel:server default_channel <mode_name>" }
+        }
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel:server default_channel <mode_name>" }
+        }
+        return .DefaultChannelSet { raw_mode: move mode_s }
+    }
+    if sub == "player_tracking" {
+        if p3 >= raw.len() { return .PlayerTrackingGet }
+        let (arg, end_p): (str, u64) = read_word(raw, p3)
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel:server player_tracking true|false" }
+        }
+        return match parse_strict_bool(arg) {
+            .Some(v) => .PlayerTrackingSet { value: v },
+            .None => .Invalid { message: "Usage: /pingwheel:server player_tracking true|false" },
+        }
+    }
+    if sub == "other_entity_tracking" {
+        if p3 >= raw.len() { return .OtherEntityTrackingGet }
+        let (arg, end_p): (str, u64) = read_word(raw, p3)
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel:server other_entity_tracking true|false" }
+        }
+        return match parse_strict_bool(arg) {
+            .Some(v) => .OtherEntityTrackingSet { value: v },
+            .None => .Invalid { message: "Usage: /pingwheel:server other_entity_tracking true|false" },
+        }
+    }
+    if sub == "allow_spectator_ping" {
+        if p3 >= raw.len() { return .AllowSpectatorGet }
+        let (arg, end_p): (str, u64) = read_word(raw, p3)
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel:server allow_spectator_ping true|false" }
+        }
+        return match parse_strict_bool(arg) {
+            .Some(v) => .AllowSpectatorSet { value: v },
+            .None => .Invalid { message: "Usage: /pingwheel:server allow_spectator_ping true|false" },
+        }
+    }
+    if sub == "regen_time" {
+        if p3 >= raw.len() { return .RegenTimeGet }
+        let (arg, end_p): (str, u64) = read_word(raw, p3)
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel:server regen_time <milliseconds>" }
+        }
+        return match parse_non_neg_i32(arg) {
+            .Some(v) => .RegenTimeSet { value: v },
+            .None => .Invalid { message: "Usage: /pingwheel:server regen_time <milliseconds>" },
+        }
+    }
+    if sub == "rate_limit" {
+        if p3 >= raw.len() { return .RateLimitGet }
+        let (arg, end_p): (str, u64) = read_word(raw, p3)
+        if skip_spaces(raw, end_p) < raw.len() {
+            return .Invalid { message: "Usage: /pingwheel:server rate_limit <limit>" }
+        }
+        return match parse_non_neg_i32(arg) {
+            .Some(v) => .RateLimitSet { value: v },
+            .None => .Invalid { message: "Usage: /pingwheel:server rate_limit <limit>" },
+        }
+    }
+    .Invalid { message: "Unknown subcommand. Use /pingwheel:server help" }
+}
+
+/// Builds the localized `/pingwheel help` text matching upstream `ClientCommandBuilder`.
+pub fn format_client_help() -> str needs { marrow.Assets } {
+    let d_ping: str = localize_or("command.pingwheel.ping.description", "ping a location at the given coordinates")
+    let d_clear: str = localize_or("command.pingwheel.clear.description", "remove all pings from your view")
+    let d_cfg: str = localize_or("command.pingwheel.config.description", "open configuration interface")
+    let d_cget: str = localize_or("command.pingwheel.channel.get.description", "get your current channel")
+    let d_cset: str = localize_or("command.pingwheel.channel.set.description", "set your channel, use \"\" for default channel")
+    "\n§f/pingwheel ping <x> <y> <z>\n§7(${d_ping})\n§f/pingwheel clear\n§7(${d_clear})\n§f/pingwheel config\n§7(${d_cfg})\n§f/pingwheel channel\n§7(${d_cget})\n§f/pingwheel channel <channel_name>\n§7(${d_cset})"
+}
+
+/// Builds the localized `/pingwheel:server help` text in exact upstream `v1.13.1` order,
+/// split into two chunks so each stays well under `CLIENT_MESSAGE_MAX_BYTES` (`1024`).
+pub fn format_server_help_parts() -> (str, str) needs { marrow.Assets } {
+    let dc_g: str = localize_or("command.pingwheel.default_channel.get.description", "get the current default channel mode")
+    let dc_s: str = localize_or("command.pingwheel.default_channel.set.description", "set the default channel mode")
+    let pt_g: str = localize_or("command.pingwheel.player_tracking.get.description", "check if player tracking is currently enabled")
+    let pt_s: str = localize_or("command.pingwheel.player_tracking.set.description", "enable or disable the tracking of players")
+    let ot_g: str = localize_or("command.pingwheel.other_entity_tracking.get.description", "check if non-player entity tracking is currently enabled")
+    let ot_s: str = localize_or("command.pingwheel.other_entity_tracking.set.description", "enable or disable the tracking of non-player entities")
+    let sp_g: str = localize_or("command.pingwheel.allow_spectator_ping.get.description", "check if spectators can send pings")
+    let sp_s: str = localize_or("command.pingwheel.allow_spectator_ping.set.description", "allow or prevent spectators from sending pings")
+    let rg_g: str = localize_or("command.pingwheel.regen_time.get.description", "get the current time to regenerate ping usages")
+    let rg_s: str = localize_or("command.pingwheel.regen_time.set.description", "set the time to regenerate ping usages")
+    let rl_g: str = localize_or("command.pingwheel.rate_limit.get.description", "get the current rate limit for ping usages")
+    let rl_s: str = localize_or("command.pingwheel.rate_limit.set.description", "set the rate limit for ping usages")
+
+    let p1: str = "\n§f/pingwheel:server default_channel\n§7(${dc_g})\n§f/pingwheel:server default_channel <mode_name>\n§7(${dc_s})\n§f/pingwheel:server player_tracking\n§7(${pt_g})\n§f/pingwheel:server player_tracking true|false\n§7(${pt_s})\n§f/pingwheel:server other_entity_tracking\n§7(${ot_g})\n§f/pingwheel:server other_entity_tracking true|false\n§7(${ot_s})"
+    let p2: str = "§f/pingwheel:server allow_spectator_ping\n§7(${sp_g})\n§f/pingwheel:server allow_spectator_ping true|false\n§7(${sp_s})\n§f/pingwheel:server regen_time\n§7(${rg_g})\n§f/pingwheel:server regen_time <milliseconds>\n§7(${rg_s})\n§f/pingwheel:server rate_limit\n§7(${rl_g})\n§f/pingwheel:server rate_limit <limit>\n§7(${rl_s})"
+    (move p1, move p2)
+}
