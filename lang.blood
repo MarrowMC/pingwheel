@@ -93,3 +93,69 @@ pub fn strip_section_signs(s: str) -> str {
     }
     out.to_str() ?? ""
 }
+
+@budget(max_heap_allocs: 0)
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Strips full legacy `§<code>`, `§#RRGGBB`, and `§x§R§R§G§G§B§B` formatting sequences
+/// (plus any trailing lone `§`) so formatted team names render cleanly in plain white.
+pub fn strip_formatting_codes(s: str) -> str {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] == 0xA7u8 {
+            if i + 2u64 >= n {
+                break
+            }
+            let code: u8 = raw[i + 2u64]
+            if code == '#' && i + 9u64 <= n {
+                let ok: bool = true
+                let k: u64 = 0u64
+                while k < 6u64 {
+                    if !is_hex_byte(raw[i + 3u64 + k]) {
+                        ok = false
+                    }
+                    k += 1u64
+                }
+                if ok {
+                    i += 9u64
+                    continue
+                }
+            }
+            if (code == 'x' || code == 'X') && i + 21u64 <= n {
+                let ok: bool = true
+                let k: u64 = 0u64
+                while k < 6u64 {
+                    let off: u64 = i + 3u64 + k * 3u64
+                    if raw[off] != 0xC2u8 || raw[off + 1u64] != 0xA7u8 || !is_hex_byte(raw[off + 2u64]) {
+                        ok = false
+                    }
+                    k += 1u64
+                }
+                if ok {
+                    i += 21u64
+                    continue
+                }
+            }
+            // Skip `§` plus the single following UTF-8 scalar (legacy formatting code).
+            let step: u64 = if code < 0x80u8 {
+                1u64
+            } else if (code & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (code & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else {
+                4u64
+            }
+            i = if i + 2u64 + step <= n { i + 2u64 + step } else { n }
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}

@@ -123,7 +123,7 @@ pub fn on_client_tick() needs {
 }
 
 /// Server `.ServerTick` hook: drains any queued C2S packets.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
         return
     }
@@ -163,7 +163,8 @@ pub fn on_hud_phase() needs {
                 .Some(v) => (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32,
                 .None => false,
             }
-            client_poll_ping_action(mut sl[0u64].client, fv.cam_pos, fv.cam_yaw, fv.cam_pitch, fv.game_time, crouching)
+            let dir: marrow.Vec3d = view_forward(fv.view_mat) ?? camera_forward(fv.cam_yaw, fv.cam_pitch)
+            client_poll_ping_action_dir(mut sl[0u64].client, fv.cam_pos, dir, fv.game_time, crouching)
         }
         let tab_held: bool = marrow.Input.keybind_down(key_player_list_hash())
         render_overlay(sl[0u64].client, gw, gh, tab_held)
@@ -196,7 +197,8 @@ pub fn on_hud_2d() needs {
                 .Some(v) => (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32,
                 .None => false,
             }
-            client_poll_ping_action(mut sl[0u64].client, fv.cam_pos, fv.cam_yaw, fv.cam_pitch, fv.game_time, crouching)
+            let dir: marrow.Vec3d = view_forward(fv.view_mat) ?? camera_forward(fv.cam_yaw, fv.cam_pitch)
+            client_poll_ping_action_dir(mut sl[0u64].client, fv.cam_pos, dir, fv.game_time, crouching)
         }
     }
     if sl[0u64].client.settings.open && !marrow.Ui.is_screen_suspended() {
@@ -232,7 +234,7 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save, mar
 }
 
 /// Server `.NetC2s` hook: drains and validates inbound `UpdateChannelC2s` and `PingLocationC2s` packets.
-pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let .Some(lease) = marrow.state_claim<LiveAnchor>(|| fresh_anchor()) else {
         return 0u32
     }
@@ -309,7 +311,7 @@ pub fn on_client_command() needs {
 /// Server `.CommandExec` hook: handles `/pingwheel:server` (permission level 2).
 pub fn on_command_exec() -> bool needs {
     marrow.Core,
-    marrow.WorldWrite,
+    marrow.Net,
     marrow.Assets,
     marrow.Save,
 } {
@@ -325,7 +327,7 @@ pub fn on_command_exec() -> bool needs {
 }
 
 /// Client `.ScreenLifecycle` hook: opens `SettingsScreen` on `SCREEN_EVENT_OPEN_CONFIG` (Mod Menu).
-pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     let .Some(ev) = marrow.Ui.screen_event() else {
         return
     }

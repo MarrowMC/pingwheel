@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "id": "04_nonop_720p",
-  "title": "Ping Wheel - Non-Op Permission Gate (1280x720)",
-  "description": "Boots a cheats-disabled survival world (perm_level 0), confirms /pingwheel:server is blocked by Brigadier/server, and confirms client /pingwheel channel and /pingwheel config work for non-ops.",
+  "id": "04_nonop_and_keybinds_720p",
+  "title": "Ping Wheel - Non-Op Permission Gate & Vanilla Key Binds Default (1280x720)",
+  "description": "Boots a cheats-disabled survival world (perm_level 0) with NO keybind overrides, confirms /pingwheel:server is denied and /pingwheel channel works, then opens vanilla Key Binds to confirm Ping Location defaults to Button 5 (Mouse 5) and Open Settings defaults to Not Bound.",
   "mods": [
     "pingwheel"
   ],
@@ -22,6 +22,9 @@
     "Command failed (result=0): /difficulty ",
     "Command failed (result=0): /clear @p",
     "Command failed (result=0): /kill @e",
+    "Command failed (result=0): /effect ",
+    "Command failed (result=0): /team ",
+    "Command failed (result=0): /damage ",
     "Command failed (result=0): fill ",
     "Command failed (result=0): /setblock ",
     "Command failed (result=0): /tp ",
@@ -50,7 +53,7 @@
     "overrideHeight": 720,
     "renderClouds": "false",
     "graphicsMode": 1,
-    "bobView": false,
+    "bobView": true,
     "fov": 70,
     "gamma": 0.7,
     "pauseOnLostFocus": false
@@ -247,6 +250,267 @@
       "file": "no_02_client_cmd_allowed.png",
       "max_checker_edges": 0,
       "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.PauseScreen",
+      "timeout_ms": 10000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 268,
+        "y": 180,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.options.OptionsScreen",
+      "timeout_ms": 10000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 399,
+        "y": 125,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.options.controls.ControlsScreen",
+      "timeout_ms": 10000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 400,
+        "y": 47,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.options.controls.KeyBindsScreen",
+      "timeout_ms": 10000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 320,
+        "y": 180,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "scroll",
+        "x": 320,
+        "y": 180,
+        "dy": -40,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "scroll",
+        "x": 320,
+        "y": 180,
+        "dy": -40,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "scroll",
+        "x": 320,
+        "y": 180,
+        "dy": -40,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "scroll",
+        "x": 320,
+        "y": 180,
+        "dy": -40,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "no_03_keybinds_mouse5_default.png",
+      "phase": "keybinds"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "no_03_keybinds_mouse5_default.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
     }
   ],
   "assertions": [

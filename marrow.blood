@@ -5,7 +5,7 @@ Mod {
     name: "Ping Wheel (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
     description: "Mark locations, entities, and dropped items for teammates with 3D-projected pings, off-screen indicators, channels, and directional sound. Unofficial Marrow port of LukenSkyne/Minecraft-Ping-Wheel (v1.13.1)."
@@ -25,7 +25,7 @@ Mod {
     ]
     has_config_screen: true
     namespaces: ["pingwheel"]
-    caps: [.WorldRead, .WorldWrite, .Render, .Hud, .Input, .Assets, .Net, .Save]
+    caps: [.WorldRead, .Render, .Hud, .Input, .Assets, .Net, .Save]
     hooks: [
         .Init,
         .Shutdown,
