@@ -2,7 +2,7 @@
 
 > **Unofficial port.** This repository is a clean-room Blood port of [LukenSkyne/Minecraft-Ping-Wheel](https://github.com/LukenSkyne/Minecraft-Ping-Wheel) (`v1.13.1`, MIT) for standalone [Marrow](https://marrowmc.com) on unmodified vanilla Minecraft `26.4.1`. It is not made by, endorsed by, or affiliated with Luken (`LukenSkyne`), `RXJpaw`, or Mojang Studios.
 
-> **Status: `v0.0.1` pre-release (`59/59` parity).** Built and verified live on standalone Minecraft `26.4.1`. Requires Marrow `v0.3.9+` (post-`v0.3.8` `0a721568+`, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`). See [`PARITY.md`](PARITY.md) for the full row-by-row matrix.
+> **Status: `v0.0.2` pre-release (`59/59` parity).** Built and verified live on standalone Minecraft `26.4.1`. Requires Marrow `v0.3.18+`. See [`PARITY.md`](PARITY.md) for the full row-by-row matrix.
 
 ![Ping Wheel on standalone Marrow 26.4.1](docs/cover.webp)
 
@@ -30,7 +30,7 @@ marrow check . --strict-wiring
 marrow test . --sdk <marrow-sdk-dir> --db <private-db-dir>
 marrow fuse --compile . -o pingwheel.clot --mc 26.4.1 --sdk <marrow-sdk-dir> --db <private-fuse-db> --release
 marrow pack . -o out/pack --json
-marrow check out/pack/pingwheel-0.0.1.marrow --sandbox
+marrow check out/pack/pingwheel-0.0.2.marrow --sandbox
 ```
 
 ## License and Attribution

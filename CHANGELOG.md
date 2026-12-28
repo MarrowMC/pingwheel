@@ -2,6 +2,16 @@
 
 All notable changes to this unofficial Marrow port of Ping Wheel are documented here.
 
+## 2026-12-28 v0.0.2
+
+### Highlights
+
+- The sound of a ping keeps coming from the right direction while you turn or move. ([#6](https://github.com/MarrowMC/pingwheel/pull/6))
+- The Simplified Chinese translation is complete. ([#6](https://github.com/MarrowMC/pingwheel/pull/6))
+- Requires Marrow `v0.3.18` or newer.
+
+**Full Changelog**: https://github.com/MarrowMC/pingwheel/compare/v0.0.1...v0.0.2
+
 ## 2026-12-25 v0.0.1
 
 Initial unofficial, clean-room Marrow port of [LukenSkyne/Minecraft-Ping-Wheel](https://github.com/LukenSkyne/Minecraft-Ping-Wheel) `v1.13.1` (`26.4.1`, `1ba955340c58264cb3bcf09934407d0fb797b5b5`, plus world-bounds guard `810e68b5361e59664d9efa6830ba1f1242c75227`, MIT) for standalone vanilla Minecraft `26.4.1`. Not made by, endorsed by, or affiliated with Luken (`LukenSkyne`), `RXJpaw`, or Mojang Studios. Requires Marrow `v0.3.9+` (post-`v0.3.8` `0a721568+`, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`).

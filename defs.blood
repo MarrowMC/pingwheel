@@ -7,7 +7,7 @@ namespace pingwheel
 pub const MOD_ID: str = "pingwheel"
 
 /// Ported mod version string displayed in server mismatch notices.
-pub const MOD_VERSION: str = "0.0.1"
+pub const MOD_VERSION: str = "0.0.2"
 
 /// Upstream Ping Wheel version tracked by this port.
 pub const UPSTREAM_VERSION: str = "1.13.1"
