@@ -8,7 +8,7 @@
 - **Target:** Standalone Marrow (`sdk: "^0.3.18"`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
 - **Verified snapshot:** `snap-0a721568` (`marrow 0.3.8` post-release, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`)
 - **Capabilities:** `[.WorldRead, .Render, .Hud, .Input, .Assets, .Net, .Save]` (`0x000000000000107b`; no `.WorldWrite`)
-- **Status:** `SHIPPED` (`v0.0.1` pre-release; `59/59` applicable rows `done`, `0` `blocked`, `0` `todo`)
+- **Status:** `SHIPPED` (`v0.0.2` pre-release; `59/59` applicable rows `done`, `0` `blocked`, `0` `todo`)
 
 ## Summary Counts
 
