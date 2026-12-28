@@ -111,6 +111,19 @@ pub struct FrameView {
     pub dim: i32
 }
 
+/// One active directional `pingwheel:ping` client sound voice repositioned each tick.
+@derive(Copy)
+pub struct PingSoundVoice {
+    /// Per-mod-slot voice handle passed to `Ui.play_client_sound_voice`.
+    pub voice_id: u64
+    /// Fixed world-space ping position used to remap direction from the camera.
+    pub target_pos: marrow.Vec3d
+    /// Initial playback volume (`ping_volume / 100`).
+    pub volume: f32
+    /// Dimension ID where the ping sound started.
+    pub dim: i32
+}
+
 /// Client-side state (strictly isolated from `ServerState`).
 pub struct ClientState {
     /// Active client configuration.
@@ -163,6 +176,10 @@ pub struct ClientState {
     pub unit_meters_tmpl: str
     /// Tick counter for lightweight periodic refreshes (author tab names, localization).
     pub tick_counter: u64
+    /// Active directional `pingwheel:ping` voices awaiting per-tick `SOUND_UPDATE`.
+    pub sound_voices: Vec<PingSoundVoice>
+    /// Next non-zero voice handle for `Ui.play_client_sound_voice`.
+    pub next_voice_id: u64
 }
 
 /// Returns a fresh `KeybindCache` with sensible English defaults before the first catalog read.
@@ -206,6 +223,8 @@ pub fn ClientState.new() -> ClientState {
         settings: SettingsScreenState.new()
         unit_meters_tmpl: "%sm"
         tick_counter: 0u64
+        sound_voices: Vec.new<PingSoundVoice>()
+        next_voice_id: 1u64
     }
 }
 
@@ -296,6 +315,7 @@ pub fn client_clear_pings(mut cli: ClientState) {
 /// Resets transient session state (pings, screen, world epoch) on disconnect or shutdown.
 pub fn client_reset_session(mut cli: ClientState) {
     client_clear_pings(mut cli)
+    cli.sound_voices.clear()
     cli.settings.reset()
     cli.in_world = false
     cli.last_world_epoch = 0u64
@@ -642,27 +662,142 @@ pub fn trace_directional(
     }
 }
 
-/// Plays the directional `pingwheel:ping` sound if `ping_dim == cur_dim` and `ping_volume > 0`.
+/// Stops all active directional `pingwheel:ping` sound voices and clears tracked handles.
+pub fn client_stop_ping_sounds(mut cli: ClientState) needs { marrow.Ui } {
+    if cli.sound_voices.is_empty() {
+        return
+    }
+    let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let _ok: bool = marrow.Ui.play_client_sound_voice(
+        0u64,
+        0u64,
+        marrow.SOUND_SOURCE_MASTER,
+        0.0f32,
+        1.0f32,
+        marrow.SOUND_STOP,
+        zero,
+    )
+    cli.sound_voices.clear()
+}
+
+priv fn remove_sound_voice_ordered(mut voices: Vec<PingSoundVoice>, idx: u64) {
+    let n: u64 = voices.len()
+    if idx >= n {
+        return
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        voices[i] = voices[i + 1u64]
+        i += 1u64
+    }
+    let _ = try voices.pop()
+}
+
+/// Repositions active directional `pingwheel:ping` voices relative to `listener_pos`,
+/// matching upstream `DirectionalSoundInstance.tick()`. Stops voices on disconnect or
+/// dimension change and prunes voices that have finished playing.
+pub fn client_tick_ping_sounds(mut cli: ClientState, listener_pos: marrow.Vec3d) needs { marrow.Ui } {
+    if cli.sound_voices.is_empty() {
+        return
+    }
+    if !cli.in_world {
+        client_stop_ping_sounds(mut cli)
+        return
+    }
+    let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let i: u64 = 0u64
+    while i < cli.sound_voices.len() {
+        let v: PingSoundVoice = cli.sound_voices[i]
+        if v.dim != cli.dimension {
+            let _ = marrow.Ui.play_client_sound_voice(
+                0u64,
+                v.voice_id,
+                marrow.SOUND_SOURCE_MASTER,
+                0.0f32,
+                1.0f32,
+                marrow.SOUND_STOP,
+                zero,
+            )
+            remove_sound_voice_ordered(mut cli.sound_voices, i)
+            continue
+        }
+        if marrow.Ui.client_voice_state(v.voice_id) == marrow.VOICE_NONE {
+            remove_sound_voice_ordered(mut cli.sound_voices, i)
+            continue
+        }
+        let sound_pos: marrow.Vec3d = map_directional_sound_pos(listener_pos, v.target_pos)
+        let ok: bool = marrow.Ui.play_client_sound_voice(
+            sound_ping_hash(),
+            v.voice_id,
+            marrow.SOUND_SOURCE_MASTER,
+            v.volume,
+            1.0f32,
+            marrow.SOUND_UPDATE,
+            sound_pos,
+        )
+        if !ok {
+            remove_sound_voice_ordered(mut cli.sound_voices, i)
+            continue
+        }
+        i += 1u64
+    }
+}
+
+/// Starts a tracked directional `pingwheel:ping` voice if `ping_dim == cli.dimension`
+/// and `cli.cfg.ping_volume > 0`, so `client_tick_ping_sounds` can reposition it each tick.
 pub fn play_ping_sound(
-    cfg: ClientConfig,
+    mut cli: ClientState,
     listener_pos: marrow.Vec3d,
     ping_pos: marrow.Vec3d,
     ping_dim: i32,
-    cur_dim: i32,
 ) needs { marrow.Ui } {
-    if ping_dim != cur_dim || cfg.ping_volume <= 0i32 {
+    if ping_dim != cli.dimension || cli.cfg.ping_volume <= 0i32 {
         return
     }
-    let vol: f32 = cfg.ping_volume.to_f32() / 100.0f32
+    // Prune finished voices before checking the per-slot cap.
+    let i: u64 = 0u64
+    while i < cli.sound_voices.len() {
+        if marrow.Ui.client_voice_state(cli.sound_voices[i].voice_id) == marrow.VOICE_NONE {
+            remove_sound_voice_ordered(mut cli.sound_voices, i)
+        } else {
+            i += 1u64
+        }
+    }
+    let cap: u64 = marrow.CLIENT_VOICE_MAX_PER_SLOT.to_u64()
+    if cap > 0u64 && cli.sound_voices.len() >= cap {
+        let oldest: PingSoundVoice = cli.sound_voices[0u64]
+        let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        let _ = marrow.Ui.play_client_sound_voice(
+            0u64,
+            oldest.voice_id,
+            marrow.SOUND_SOURCE_MASTER,
+            0.0f32,
+            1.0f32,
+            marrow.SOUND_STOP,
+            zero,
+        )
+        remove_sound_voice_ordered(mut cli.sound_voices, 0u64)
+    }
+    let vid: u64 = if cli.next_voice_id == 0u64 { 1u64 } else { cli.next_voice_id }
+    cli.next_voice_id = if vid == u64.MAX { 1u64 } else { vid + 1u64 }
+    let vol: f32 = cli.cfg.ping_volume.to_f32() / 100.0f32
     let sound_pos: marrow.Vec3d = map_directional_sound_pos(listener_pos, ping_pos)
-    let _ok: bool = marrow.Ui.play_client_sound(
+    if marrow.Ui.play_client_sound_voice(
         sound_ping_hash(),
+        vid,
         marrow.SOUND_SOURCE_MASTER,
         vol,
         1.0f32,
-        false,
+        0u16,
         sound_pos,
-    )
+    ) {
+        cli.sound_voices.push(PingSoundVoice {
+            voice_id: vid
+            target_pos: ping_pos
+            volume: vol
+            dim: ping_dim
+        })
+    }
 }
 
 /// Plays the 2D UI `pingwheel:lock` sound at `0.25 * ping_volume / 100`.
@@ -739,7 +874,7 @@ pub fn client_accept_ping_packet(
     let sound_pos: marrow.Vec3d = pv.pos
     let pdim: i32 = pv.dimension
     client_add_or_replace_ping(mut cli, move pv)
-    play_ping_sound(cli.cfg, listener_pos, sound_pos, pdim, cli.dimension)
+    play_ping_sound(mut cli, listener_pos, sound_pos, pdim)
     true
 }
 
@@ -1155,6 +1290,7 @@ pub fn client_on_tick(mut cli: ClientState) needs {
     let now_in_world: bool = wid.world_epoch != 0u64 || vitals_opt.is_some()
 
     if !now_in_world {
+        client_stop_ping_sounds(mut cli)
         if cli.in_world {
             client_clear_pings(mut cli)
             cli.in_world = false
@@ -1167,6 +1303,7 @@ pub fn client_on_tick(mut cli: ClientState) needs {
     } else {
         let joined: bool = !cli.in_world || (wid.world_epoch != 0u64 && wid.world_epoch != cli.last_world_epoch)
         if joined {
+            client_stop_ping_sounds(mut cli)
             client_clear_pings(mut cli)
             cli.in_world = true
             cli.last_world_epoch = wid.world_epoch
@@ -1199,6 +1336,10 @@ pub fn client_on_tick(mut cli: ClientState) needs {
         }
     }
 
+    if cli.in_world && !cli.sound_voices.is_empty() {
+        let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+        client_tick_ping_sounds(mut cli, marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z })
+    }
     let _drained: u32 = client_drain_s2c(mut cli)
     client_refresh_keybinds(mut cli)
 
