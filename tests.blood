@@ -1297,3 +1297,99 @@ test "pillar_k_camera_matrices_and_raycast_visual_4096" {
         assert near_f64(h_crouch.pos.z, 4.0f64, 1.0e-4f64)
     }
 }
+
+priv fn sim_last_sound(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Option<marrow.SoundEvent> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.SoundEvent>>(
+        sim,
+        |mut s: marrow.SimState| -> Option<marrow.SoundEvent> {
+            if s.sounds.is_empty() { .None } else { .Some(s.sounds[s.sounds.len() - 1u64]) }
+        },
+    )
+}
+
+test "simhost_directional_ping_sound_voice_updates_and_cleanup" {
+    let sim = marrow.sim_new()
+    let me: Uuid = Uuid { hi: 1u64, lo: 2u64 }
+    let cam0: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let target: marrow.Vec3d = marrow.Vec3d { x: 100.0f64, y: 64.0f64, z: 0.0f64 }
+
+    provide { marrow.SimHost(sim) } {
+        let cli: ClientState = ClientState.new()
+        cli.in_world = true
+        cli.dimension = 0i32
+        cli.cfg.ping_volume = 50i32
+
+        // Wrong dimension and zero volume do not start a voice.
+        play_ping_sound(mut cli, cam0, target, -1i32)
+        assert cli.sound_voices.is_empty()
+        cli.cfg.ping_volume = 0i32
+        play_ping_sound(mut cli, cam0, target, 0i32)
+        assert cli.sound_voices.is_empty()
+        cli.cfg.ping_volume = 50i32
+
+        // Accepting a ping starts a tracked 3D one-shot voice mapped to 14 blocks toward target.
+        assert client_accept_ping_packet(
+            mut cli,
+            PingLocationS2c { channel: "", pos: target, entity: .None, sequence: 1i32, dimension: 0i32, author: me },
+            cam0,
+            cam0,
+        )
+        assert cli.sound_voices.len() == 1u64
+        let vid1: u64 = cli.sound_voices[0u64].voice_id
+        assert vid1 != 0u64
+        assert marrow.Ui.client_voice_state(vid1) == marrow.VOICE_PLAYING
+        let .Some(ev0) = sim_last_sound(sim) else { assert false; return }
+        assert ev0.voice_id == vid1
+        assert (ev0.flags & marrow.SOUND_UPDATE) == 0u16
+        assert std.f64.abs(ev0.pos.x - 14.0f64) < 1.0e-6f64
+        assert std.f32.abs(ev0.volume - 0.5f32) < 1.0e-6f32
+
+        // Moving the listener to (68, 64, 0) (32 blocks away -> mapped 7 blocks -> x = 75) emits SOUND_UPDATE.
+        let cam1: marrow.Vec3d = marrow.Vec3d { x: 68.0f64, y: 64.0f64, z: 0.0f64 }
+        client_tick_ping_sounds(mut cli, cam1)
+        assert cli.sound_voices.len() == 1u64
+        let .Some(ev1) = sim_last_sound(sim) else { assert false; return }
+        assert ev1.voice_id == vid1
+        assert (ev1.flags & marrow.SOUND_UPDATE) != 0u16
+        assert std.f64.abs(ev1.pos.x - 75.0f64) < 1.0e-6f64
+
+        // Finished voice (VOICE_NONE) is pruned without emitting another SOUND_UPDATE.
+        let before_cnt: u64 = sim_sound_count(sim, sound_ping_hash())
+        marrow.sim_set_client_voice_state(sim, 0u32, vid1, marrow.VOICE_NONE)
+        client_tick_ping_sounds(mut cli, cam1)
+        assert cli.sound_voices.is_empty()
+        assert sim_sound_count(sim, sound_ping_hash()) == before_cnt
+
+        // Dimension change stops and removes the voice.
+        play_ping_sound(mut cli, cam0, target, 0i32)
+        assert cli.sound_voices.len() == 1u64
+        let vid2: u64 = cli.sound_voices[0u64].voice_id
+        cli.dimension = -1i32
+        client_tick_ping_sounds(mut cli, cam0)
+        assert cli.sound_voices.is_empty()
+        assert marrow.Ui.client_voice_state(vid2) == marrow.VOICE_NONE
+
+        // Exceeding CLIENT_VOICE_MAX_PER_SLOT (32) evicts and stops the oldest voice.
+        cli.dimension = 0i32
+        let cap: u64 = marrow.CLIENT_VOICE_MAX_PER_SLOT.to_u64()
+        let k: u64 = 0u64
+        let first_vid: u64 = 0u64
+        while k <= cap {
+            play_ping_sound(mut cli, cam0, target, 0i32)
+            if k == 0u64 {
+                first_vid = cli.sound_voices[0u64].voice_id
+            }
+            k += 1u64
+        }
+        assert cli.sound_voices.len() == cap
+        assert marrow.Ui.client_voice_state(first_vid) == marrow.VOICE_NONE
+
+        // Leaving the world stops all active voices and clears tracked handles.
+        let last_vid: u64 = cli.sound_voices[cap - 1u64].voice_id
+        cli.in_world = false
+        client_tick_ping_sounds(mut cli, cam0)
+        assert cli.sound_voices.is_empty()
+        assert marrow.Ui.client_voice_state(last_vid) == marrow.VOICE_NONE
+    }
+    marrow.sim_close(move sim)
+}

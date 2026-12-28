@@ -24,7 +24,7 @@ All `.blood` source files in this repository are clean-room implementations writ
 - `assets/pingwheel/textures/cross.png` (15x15 RGBA)
 - `assets/pingwheel/textures/lock.png` (15x15 RGBA)
 - `assets/pingwheel/textures/ping.png` (1x1 RGBA resource-pack override sentinel)
-- `assets/pingwheel/lang/{ar_sa,de_de,en_us,es_ar,fr_fr,pl_pl,tr_tr,uk_ua,zh_cn,zh_tw}.json` (`en_us.json` also includes `command.pingwheel.ping.reject` from upstream commit `810e68b5361e59664d9efa6830ba1f1242c75227`)
+- `assets/pingwheel/lang/{ar_sa,de_de,en_us,es_ar,fr_fr,pl_pl,tr_tr,uk_ua,zh_cn,zh_tw}.json` (`en_us.json` also includes `command.pingwheel.ping.reject` from upstream commit `810e68b5361e59664d9efa6830ba1f1242c75227`; `zh_cn.json` synced from upstream commit `bb740f3be367124ccdeb625ea63964fe9f696ca9`)
 
 ## Audit Notes and Exclusions
 

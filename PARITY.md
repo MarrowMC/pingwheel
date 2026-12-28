@@ -2,10 +2,10 @@
 
 - **Upstream:** [LukenSkyne/Minecraft-Ping-Wheel](https://github.com/LukenSkyne/Minecraft-Ping-Wheel)
 - **Pinned tag / branch:** `v1.13.1-fabric-26.4.1` / `26.4.1`
-- **Pinned commit:** `1ba955340c58264cb3bcf09934407d0fb797b5b5` (plus world-bounds fix `810e68b5361e59664d9efa6830ba1f1242c75227`)
+- **Pinned commit:** `1ba955340c58264cb3bcf09934407d0fb797b5b5` (plus world-bounds fix `810e68b5361e59664d9efa6830ba1f1242c75227` and `zh_cn.json` sync `bb740f3be367124ccdeb625ea63964fe9f696ca9`)
 - **License:** MIT (blob `a0e67c59e256f7c3923124634d93acd228cc31b9`, preserved in `LICENSE-UPSTREAM`)
 - **Upstream resource namespace:** `pingwheel` (verified: renamed from `ping-wheel` in upstream `v1.12.0`)
-- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `v0.3.9+`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.18"`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
 - **Verified snapshot:** `snap-0a721568` (`marrow 0.3.8` post-release, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`)
 - **Capabilities:** `[.WorldRead, .Render, .Hud, .Input, .Assets, .Net, .Save]` (`0x000000000000107b`; no `.WorldWrite`)
 - **Status:** `SHIPPED` (`v0.0.1` pre-release; `59/59` applicable rows `done`, `0` `blocked`, `0` `todo`)
@@ -101,9 +101,9 @@
 | `CF-02` | `ServerConfig` (6 fields) | `defaultChannelMode`, `playerTrackingEnabled`, `otherEntityTrackingEnabled`, `allowSpectatorPing`, `msToRegenerate`, `rateLimit` | `done` | Stored under `server.*` in `pingwheel.bcfg` |
 | `CF-03` | `SettingsScreen` + Mod Menu (`OPEN_CONFIG`) | 4 sections, 10 options (sliders/cycles/toggles), centered 128-char `Ping Channel` field with `Synced to Vanilla Team` placeholder, tooltips, `Done`, pauses SP, saves on close | `done` | Native `kit_vanilla` dark/high-contrast 9-slice UI; `has_config_screen: true`; verified live at 720p & 1440p + relaunch persistence (`11_settings_synced_team.png`, `13_relaunch_settings_persisted.png`, `uw_03_settings_3440x1440.png`) |
 | `AU-01` | `pingwheel:ping` (`ping.ogg`) & `pingwheel:lock` | `TBL_SOUND` + `sounds.json` (incl. `ui.button.click` event ref at pitch `1.3`) + subtitles | `done` | Verified live via `--audio-wav` (`max_volume: -12.4 dB`, 2 bursts, `audio_01_ping_subtitle.png`, `audio_02_lock_subtitle.png`) |
-| `AU-02` | Directional ping sound mapping | `SoundSource.MASTER`, `pingVolume / 100`, mapped to `min(dist, 64) / 64 * 14` blocks toward ping | `done` | `Ui.play_client_sound(..., relative: false, sound_pos)` (optional mid-0.5s tick repositioning during `ping.ogg` is deferred core polish) |
+| `AU-02` | Directional ping sound mapping | `SoundSource.MASTER`, `pingVolume / 100`, mapped to `min(dist, 64) / 64 * 14` blocks toward ping | `done` | `Ui.play_client_sound_voice` with per-tick `SOUND_UPDATE` repositioning, `Ui.client_voice_state` pruning, 32-voice cap eviction, and `SOUND_STOP` on disconnect/world swap/dimension change |
 | `AS-01` | Textures & icon | `arrow.png`, `cross.png`, `lock.png`, `ping.png`, `icon.png` | `done` | Copied verbatim under `assets/pingwheel/` |
-| `AS-02` | All 10 locales | `ar_sa`, `de_de`, `en_us`, `es_ar`, `fr_fr`, `pl_pl`, `tr_tr`, `uk_ua`, `zh_cn`, `zh_tw` | `done` | `mloc2 = 517` entries fused; `en_us.json` has 81 keys (incl. `command.pingwheel.ping.reject`) |
+| `AS-02` | All 10 locales | `ar_sa`, `de_de`, `en_us`, `es_ar`, `fr_fr`, `pl_pl`, `tr_tr`, `uk_ua`, `zh_cn`, `zh_tw` | `done` | `en_us.json` and `zh_cn.json` each have 81 keys (`zh_cn.json` synced from upstream `bb740f3be367124ccdeb625ea63964fe9f696ca9`, +45 keys) |
 
 ## 7. Optional External-Mod / Legacy-Loader Rows (N/A)
 
