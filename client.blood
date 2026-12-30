@@ -628,15 +628,20 @@ pub fn trace_directional(
             if eu.is_nil() || (!ignore_uuid.is_nil() && eu == ignore_uuid) {
                 continue
             }
+            let pick_r: f64 = match marrow.WorldRead.entity_pick_radius(eid) {
+                .Some(r) => if r.is_finite() && r > 0.0f32 { r.to_f64() } else { 0.0f64 },
+                .None => 0.0f64,
+            }
+            let inflate: f64 = pick_r + ENTITY_RAY_INFLATE
             let inf_min: marrow.Vec3d = marrow.Vec3d {
-                x: info.bb_min.x - ENTITY_RAY_INFLATE
-                y: info.bb_min.y - ENTITY_RAY_INFLATE
-                z: info.bb_min.z - ENTITY_RAY_INFLATE
+                x: info.bb_min.x - inflate
+                y: info.bb_min.y - inflate
+                z: info.bb_min.z - inflate
             }
             let inf_max: marrow.Vec3d = marrow.Vec3d {
-                x: info.bb_max.x + ENTITY_RAY_INFLATE
-                y: info.bb_max.y + ENTITY_RAY_INFLATE
-                z: info.bb_max.z + ENTITY_RAY_INFLATE
+                x: info.bb_max.x + inflate
+                y: info.bb_max.y + inflate
+                z: info.bb_max.z + inflate
             }
             if ray_aabb_clip(origin, dir, best_ent_dist, inf_min, inf_max) is .Some(t) {
                 if t < best_ent_dist {
