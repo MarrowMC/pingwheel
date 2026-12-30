@@ -1393,3 +1393,47 @@ test "simhost_directional_ping_sound_voice_updates_and_cleanup" {
     }
     marrow.sim_close(move sim)
 }
+
+test "entity_raycast_includes_pick_radius_issue_8" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let me: Uuid = Uuid { hi: 1u64, lo: 100u64 }
+    let proj_u: Uuid = Uuid { hi: 9u64, lo: 900u64 }
+    // Fireball AABB: x in [-0.5, 0.5], y in [64.0, 65.0], z in [9.5, 10.5].
+    let proj: ai.EntityId = marrow.sim_add_entity(
+        sim,
+        "minecraft:fireball",
+        0i32,
+        marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 10.0f64 },
+        0.5f32,
+        1.0f32,
+        0.0f32,
+    )
+    marrow.sim_set_entity_uuid(sim, proj, .Some((proj_u.hi, proj_u.lo)))
+    let fwd: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+
+    provide { marrow.SimHost(sim) } {
+        // Unset pick_radius (.None) -> inflates by 0.25 only (x in [-0.75, 0.75]).
+        let h_in0: Option<PingHit> = trace_directional(0i32, marrow.Vec3d { x: 0.70f64, y: 64.5f64, z: 0.0f64 }, fwd, 50.0f64, false, me)
+        assert h_in0 is .Some(_)
+        let h_out0: Option<PingHit> = trace_directional(0i32, marrow.Vec3d { x: 0.80f64, y: 64.5f64, z: 0.0f64 }, fwd, 50.0f64, false, me)
+        assert h_out0 is .None
+
+        // Explicit pick_radius = 0.0 -> still inflates by 0.25 only.
+        marrow.sim_set_entity_pick_radius(sim, proj, 0.0f32)
+        assert trace_directional(0i32, marrow.Vec3d { x: 0.70f64, y: 64.5f64, z: 0.0f64 }, fwd, 50.0f64, false, me) is .Some(_)
+        assert trace_directional(0i32, marrow.Vec3d { x: 0.80f64, y: 64.5f64, z: 0.0f64 }, fwd, 50.0f64, false, me) is .None
+
+        // Pickable Projectile pick_radius = 1.0 -> inflates by 1.0 + 0.25 = 1.25 (x in [-1.75, 1.75]).
+        marrow.sim_set_entity_pick_radius(sim, proj, 1.0f32)
+        let .Some(h_in1) = trace_directional(0i32, marrow.Vec3d { x: 1.70f64, y: 64.5f64, z: 0.0f64 }, fwd, 50.0f64, false, me) else {
+            assert false
+            return
+        }
+        assert h_in1.entity == .Some(proj_u)
+        // Entry z is 9.5 - 1.25 = 8.25.
+        assert h_in1.pos.z > 8.24f64 && h_in1.pos.z < 8.26f64
+        // Just outside 0.5 + 1.0 + 0.25 = 1.75 misses.
+        assert trace_directional(0i32, marrow.Vec3d { x: 1.80f64, y: 64.5f64, z: 0.0f64 }, fwd, 50.0f64, false, me) is .None
+    }
+    marrow.sim_close(move sim)
+}

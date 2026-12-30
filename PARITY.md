@@ -5,7 +5,7 @@
 - **Pinned commit:** `1ba955340c58264cb3bcf09934407d0fb797b5b5` (plus world-bounds fix `810e68b5361e59664d9efa6830ba1f1242c75227` and `zh_cn.json` sync `bb740f3be367124ccdeb625ea63964fe9f696ca9`)
 - **License:** MIT (blob `a0e67c59e256f7c3923124634d93acd228cc31b9`, preserved in `LICENSE-UPSTREAM`)
 - **Upstream resource namespace:** `pingwheel` (verified: renamed from `ping-wheel` in upstream `v1.12.0`)
-- **Target:** Standalone Marrow (`sdk: "^0.3.18"`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.29"`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
 - **Verified snapshot:** `snap-0a721568` (`marrow 0.3.8` post-release, `SDK_SCHEMA_HASH = 0x1AECB5AA9DDB141E`)
 - **Capabilities:** `[.WorldRead, .Render, .Hud, .Input, .Assets, .Net, .Save]` (`0x000000000000107b`; no `.WorldWrite`)
 - **Status:** `SHIPPED` (`v0.0.2` pre-release; `59/59` applicable rows `done`, `0` `blocked`, `0` `todo`)
@@ -33,7 +33,7 @@
 | `RC-01` | Standing block raycast (`VISUAL`) | `ClipContext.Block.VISUAL` + `Fluid.NONE` (passes through glass, glass panes, iron bars, fluids) | `done` | `WorldRead.raycast_shapes(..., RAYCAST_VISUAL)`; verified live pinging diamond block at `9.5m` through glass (`03b_glass_raycast_visual.png`) |
 | `RC-02` | Crouching block raycast (`OUTLINE` + `ANY`) | `ClipContext.Block.OUTLINE` + `Fluid.ANY` when camera entity is crouching | `done` | `RAYCAST_OUTLINE \| RAYCAST_HIT_FLUIDS`; verified live hitting the glass face at `3.6m` (`03c_glass_raycast_crouch.png`) |
 | `RC-03` | Raycast distance up to `1024` / `2048` | `min(raycastDistance, pingDistance)` (default `1024`, max `2048`) | `done` | Runtime and `SimHost` raycast cap raised to `4096.0` (Marrow `#672`); verified in `marrow test` |
-| `RC-04` | Entity raycast (incl. `ItemEntity`) | Skips camera entity & spectators, inflates AABB by `pickRadius + 0.25`, closest of block/entity wins | `done` | Segmented 64-block `entity_query_box` + `ray_aabb_clip` (`0.25` inflate; optional per-entity `getPickRadius()` is deferred core polish) |
+| `RC-04` | Entity raycast (incl. `ItemEntity`) | Skips camera entity & spectators, inflates AABB by `pickRadius + 0.25`, closest of block/entity wins | `done` | Segmented 64-block `entity_query_box` + `ray_aabb_clip` (`WorldRead.entity_pick_radius` + `0.25` inflate) |
 | `RC-05` | Entity tracking & top-of-AABB anchor | Follows tracked entity by UUID at `getPosition(tickDelta) + (0, bbHeight, 0)` | `done` | Per-tick sample + `partial_tick` lerp; verified live on moved pig (`04_item_and_entity_pings.png` -> `05_entity_moved_tracked.png`) |
 | `RC-06` | Dropped `ItemEntity` icon capture | Copies `ItemEntity.getItem()` when `itemIconVisible` is `true` | `done` | `WorldRead.entity_item(eid, ENTITY_HAND_MAIN)` + `stack_handle_icon_key`; verified live (totem & apple) |
 | `RC-07` | Correction period & sequence replacement | Replaces own unlocked ping with same `(author, sequence)` within `correctionPeriod`; `5.0s` = infinite | `done` | Verified live (`03_correction_replace.png`) and in unit tests |
